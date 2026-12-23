@@ -27,6 +27,7 @@ pub(crate) fn allows_hop(url: &Url) -> bool {
             "/oauth/token/callBack",
             "/ve",
             "/ve/",
+            "/ve/s.shtml",
             "/ve/Login_2.jsp",
             BOOTSTRAP,
             INDEX.split('?').next().unwrap(),
@@ -53,7 +54,7 @@ pub(crate) fn allows_hop(url: &Url) -> bool {
         Some("bksy.bjtu.edu.cn") => path == "/login_introduce_t.html",
         Some("bksycenter.bjtu.edu.cn") => matches!(
             path,
-            "/oauth2.ashx" | "/NoMasterJumpPage.aspx" | "/CommonLogin.aspx"
+            "/oauth2.ashx" | "/casAuth.ashx" | "/NoMasterJumpPage.aspx" | "/CommonLogin.aspx"
         ),
         _ => false,
     }
@@ -174,10 +175,10 @@ fn next_target(base: &Url, location: &str) -> Result<Url> {
         return Err(Error::SecureChannel);
     }
     let mut next = base.join(location).map_err(|_| Error::SecureChannel)?;
-    // Kotlin upgrades only the verified undergraduate portal OAuth callback.
+    // Kotlin upgrades only the verified undergraduate portal OAuth/CAS callback.
     if next.scheme() == "http"
         && next.host_str() == Some("bksycenter.bjtu.edu.cn")
-        && next.path() == "/oauth2.ashx"
+        && matches!(next.path(), "/oauth2.ashx" | "/casAuth.ashx")
         && next.port_or_known_default() == Some(80)
         && safe_parts(&next)
     {
@@ -216,15 +217,18 @@ fn validate_landing(reply: &Reply, transport: &SchoolTransport) -> Result<()> {
 pub(crate) async fn handshake(transport: &SchoolTransport) -> Result<()> {
     let mis_home = Url::parse(&format!("{MIS}/home/")).expect("fixed MIS home URL");
     let primary = Url::parse(&format!("{MIS}/module/module/28/")).expect("fixed MIS module URL");
-    if let Ok(reply) = follow(transport, primary, mis_home.clone()).await {
-        if same_origin(&reply.url, &mis_home)
-            && parse::session_expired(reply.status, reply.url.as_str(), &reply.text())
-        {
-            return Err(Error::SessionExpired);
+    match follow(transport, primary, mis_home.clone()).await {
+        Ok(reply) => {
+            if parse::session_expired(reply.status, reply.url.as_str(), &reply.text()) {
+                return Err(Error::SessionExpired);
+            }
+            if validate_landing(&reply, transport).is_ok() {
+                return Ok(());
+            }
         }
-        if validate_landing(&reply, transport).is_ok() {
-            return Ok(());
-        }
+        Err(Error::SessionExpired) => return Err(Error::SessionExpired),
+        Err(Error::Network) => return Err(Error::Network),
+        Err(_) => {}
     }
     let module = Url::parse(&format!("{MIS}/module/module/104/")).expect("fixed MIS module URL");
     let home = Url::parse(HOME).expect("fixed portal home URL");
@@ -277,6 +281,21 @@ mod tests {
                 .unwrap()
                 .path(),
             "/ve"
+        );
+        assert_eq!(
+            next_target(&base, "http://123.121.147.7:88/ve/s.shtml")
+                .unwrap()
+                .path(),
+            "/ve/s.shtml"
+        );
+        assert_eq!(
+            next_target(
+                &base,
+                "https://bksycenter.bjtu.edu.cn/casAuth.ashx?ticket=x"
+            )
+            .unwrap()
+            .path(),
+            "/casAuth.ashx"
         );
         for target in [
             "http://bksycenter.bjtu.edu.cn/CommonLogin.aspx",

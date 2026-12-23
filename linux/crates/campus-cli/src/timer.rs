@@ -75,12 +75,28 @@ fn write_private_atomic(
 #[cfg(target_os = "linux")]
 fn manage_linux(action: &str, every: &str) -> Result<Value> {
     let home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|s| std::path::PathBuf::from(s).join(".config")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|s| std::path::PathBuf::from(s).join(".config"))
+        })
         .ok_or_else(|| storage("HOME missing"))?;
     let dir = home.join("systemd/user");
     if action == "remove" {
-        systemctl(&["disable", "--now", "campus-sync.timer"])?;
+        for name in ["campus-sync.service", "campus-sync.timer"] {
+            let path = dir.join(name);
+            if let Ok(m) = std::fs::symlink_metadata(&path)
+                && (m.file_type().is_symlink()
+                    || !std::fs::read_to_string(&path)
+                        .map_err(storage)?
+                        .contains("Description=BJTU campus"))
+            {
+                return Err(storage("existing timer file is not owned by campus"));
+            }
+        }
+        let _ = systemctl(&["disable", "--now", "campus-sync.timer"]);
         for name in ["campus-sync.service", "campus-sync.timer"] {
             let path = dir.join(name);
             if path.exists() {
@@ -146,6 +162,7 @@ const LAUNCHD_MARKER: &str = "<!-- BJTU campus periodic refresh -->";
 #[cfg(target_os = "macos")]
 fn manage_macos(action: &str, every: &str) -> Result<Value> {
     let home = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .ok_or_else(|| storage("HOME missing"))?;
     let dir = home.join("Library/LaunchAgents");

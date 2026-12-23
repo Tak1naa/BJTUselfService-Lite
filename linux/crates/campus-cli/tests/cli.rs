@@ -483,7 +483,12 @@ fn mail_offline_lists_unread_shows_detail_and_renders_friendly_errors() {
         .unwrap();
     assert!(show.status.success());
     let show_text = String::from_utf8(show.stdout).unwrap();
-    assert!(show_text.contains("选课指南.pdf") && show_text.contains("按时确认选课名单"));
+    assert!(
+        show_text.contains("选课指南.pdf")
+            && show_text.contains("按时确认选课名单")
+            && show_text.contains("附件")
+            && !show_text.contains("老师附件")
+    );
 
     let no_mail = f
         .cmd()
@@ -493,4 +498,139 @@ fn mail_offline_lists_unread_shows_detail_and_renders_friendly_errors() {
     assert_eq!(no_mail.status.code(), Some(2));
     let err_text = String::from_utf8(no_mail.stderr).unwrap();
     assert!(err_text.contains("本地暂无记录或未找到对应条目"));
+}
+
+#[test]
+fn rooms_piano_offline_filters_and_network_proxy_config() {
+    let f = Fixture::new();
+    let cfg = f
+        .cmd()
+        .args(["config", "set", "network.proxy", "system"])
+        .output()
+        .unwrap();
+    assert!(cfg.status.success());
+    let bad_cfg = f
+        .cmd()
+        .args(["config", "set", "network.proxy", "invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg.status.code(), Some(64));
+
+    let mut db = Database::open(&f.temp.path().join("data/campus-portal/campus.db")).unwrap();
+    db.save(
+        0,
+        "rooms_piano:2026-12-23",
+        &[
+            json!({
+                "id": 404,
+                "name": "单技琴房1",
+                "room_type": 1,
+                "has_piano": false,
+                "date": "2026-12-23",
+                "max_hour": 2,
+                "min_before": 1,
+                "max_before": 15,
+                "hours": [3,3,3,3,3,3,3,3,3,3,3,3,3,3]
+            }),
+            json!({
+                "id": 414,
+                "name": "单技琴房11",
+                "room_type": 1,
+                "has_piano": true,
+                "date": "2026-12-23",
+                "max_hour": 2,
+                "min_before": 1,
+                "max_before": 15,
+                "hours": [3,3,3,3,3,3,1,3,3,3,3,3,3,3]
+            }),
+            json!({
+                "id": 501,
+                "name": "综合排练厅",
+                "room_type": 2,
+                "has_piano": false,
+                "date": "2026-12-23",
+                "max_hour": 4,
+                "min_before": 1,
+                "max_before": 15,
+                "hours": [1,1,1,1,1,1,1,1,1,1,1,1,1,1]
+            }),
+        ],
+        jiff::Timestamp::now().as_second(),
+    )
+    .unwrap();
+
+    let out = f
+        .cmd()
+        .args([
+            "rooms",
+            "piano",
+            "--date",
+            "2026-12-23",
+            "--at",
+            "14",
+            "--free",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("单技琴房11")
+            && text.contains("配钢琴")
+            && !text.contains("404")
+            && !text.contains("综合排练厅")
+    );
+
+    let all_json = f.json(&[
+        "rooms",
+        "piano",
+        "--date",
+        "2026-12-23",
+        "--all",
+        "--offline",
+    ]);
+    assert_eq!(all_json["data"].as_array().unwrap().len(), 3);
+    assert_eq!(all_json["freshness"]["source"], "cache");
+    assert_eq!(all_json["freshness"]["stale"], false);
+}
+
+#[test]
+fn grades_outer_term_applies_to_gpa_selected_and_config_validates_bounds() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.json(&["grades", "--offline", "select", "add", "1", "2"])["data"]["selected"],
+        2
+    );
+    let filtered = f.json(&[
+        "grades",
+        "--offline",
+        "--term",
+        "2025-2026-1",
+        "gpa",
+        "--selected",
+    ]);
+    assert_eq!(filtered["data"]["courses"], 1);
+    assert_eq!(filtered["data"]["weighted_average"], 95.0);
+
+    let bad_ttl = f
+        .cmd()
+        .args(["config", "set", "grades.fresh_seconds", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ttl.status.code(), Some(64));
+
+    let bad_url = f
+        .cmd()
+        .args(["config", "set", "endpoints.mis", "not-a-url"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_url.status.code(), Some(64));
+
+    let mail_show = f
+        .cmd()
+        .args(["mail", "show", "m:101", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(mail_show.status.code(), Some(2));
 }

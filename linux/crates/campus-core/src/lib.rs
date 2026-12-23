@@ -137,17 +137,22 @@ pub const SLOTS: [(u16, u16); 7] = [
     (1260, 1310),
 ];
 pub fn is_staggered(place: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     place.contains("逸夫教学楼")
         || place.contains("思源西楼")
-        || regex::Regex::new(r"(?i)(^|[^a-z0-9])(YF|SX)\s*\d")
-            .unwrap()
+        || RE
+            .get_or_init(|| regex::Regex::new(r"(?i)(^|[^a-z0-9])(YF|SX)\s*\d").unwrap())
             .is_match(place)
 }
 pub fn weeks(raw: &str) -> Vec<u8> {
     let s = raw.replace(['第', '周'], "");
     let mut result = Vec::new();
     for part in s.split(',') {
-        let bits: Vec<_> = part.split('-').collect();
+        let part = part.trim();
+        if part.is_empty() {
+            return Vec::new();
+        }
+        let bits: Vec<_> = part.split('-').map(str::trim).collect();
         let Ok(a) = bits[0].parse::<u8>() else {
             return Vec::new();
         };
@@ -156,7 +161,7 @@ pub fn weeks(raw: &str) -> Vec<u8> {
         }
         let b = if bits.len() == 2 {
             match bits[1].parse::<u8>() {
-                Ok(b) if b <= 30 => b,
+                Ok(b) if b >= a && b <= 30 => b,
                 _ => return Vec::new(),
             }
         } else {
@@ -313,6 +318,20 @@ pub struct Room {
     pub cells: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PianoRoom {
+    pub id: u64,
+    pub name: String,
+    pub room_type: u64,
+    pub has_piano: bool,
+    pub date: String,
+    pub max_hour: u64,
+    pub min_before: u64,
+    pub max_before: u64,
+    /// 14 slots covering hours 8..=21 (08:00..22:00):
+    /// 1=free, 2=ordered, 3=used, 4=locked, 0=unknown.
+    pub hours: Vec<u8>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Change {
     pub kind: String,
     pub item_key: String,
@@ -321,24 +340,24 @@ pub struct Change {
 }
 /// Identity includes an occurrence number, so duplicate rows are never lost.
 pub fn detect_changes(old: &[Value], new: &[Value], key: impl Fn(&Value) -> String) -> Vec<Change> {
-    fn index(
-        rows: &[Value],
+    fn index<'a>(
+        rows: &'a [Value],
         key: &impl Fn(&Value) -> String,
-    ) -> std::collections::BTreeMap<String, Value> {
-        let mut counts = std::collections::HashMap::new();
+    ) -> std::collections::BTreeMap<String, &'a Value> {
+        let mut counts = std::collections::HashMap::with_capacity(rows.len());
         rows.iter()
             .map(|v| {
                 let k = key(v);
-                let n = counts.entry(k.clone()).or_insert(0);
+                let n = counts.entry(k.clone()).or_insert(0usize);
                 *n += 1;
-                (format!("{k}#{n}"), v.clone())
+                (format!("{k}#{n}"), v)
             })
             .collect()
     }
     let a = index(old, &key);
     let b = index(new, &key);
     let mut changes = Vec::new();
-    for (k, v) in &a {
+    for (k, &v) in &a {
         match b.get(k) {
             None => changes.push(Change {
                 kind: "deleted".into(),
@@ -346,7 +365,7 @@ pub fn detect_changes(old: &[Value], new: &[Value], key: impl Fn(&Value) -> Stri
                 before: Some(v.clone()),
                 after: None,
             }),
-            Some(w) if w != v => changes.push(Change {
+            Some(&w) if w != v => changes.push(Change {
                 kind: "modified".into(),
                 item_key: k.clone(),
                 before: Some(v.clone()),
@@ -355,7 +374,7 @@ pub fn detect_changes(old: &[Value], new: &[Value], key: impl Fn(&Value) -> Stri
             _ => {}
         }
     }
-    for (k, v) in &b {
+    for (k, &v) in &b {
         if !a.contains_key(k) {
             changes.push(Change {
                 kind: "added".into(),
@@ -368,12 +387,20 @@ pub fn detect_changes(old: &[Value], new: &[Value], key: impl Fn(&Value) -> Stri
     changes
 }
 pub fn identity(dataset: &str, v: &Value) -> String {
+    if dataset == "card" {
+        return "[\"card\"]".into();
+    }
     let keys: &[&str] = match dataset {
-        "courses" => &["course_code", "location_index", "is_selection"],
+        "courses" => &["course_code", "location_index", "weeks_mask", "place"],
         "grades" => &["course_name", "teacher", "term"],
+        "grade_types" => &["course_code"],
         "exams" => &["course_name", "exam_type"],
         "calendar" => &["term", "week"],
         "rooms" => &["room"],
+        d if d.starts_with("rooms:") => &["room"],
+        "rooms_piano" => &["date", "id"],
+        d if d.starts_with("rooms_piano:") => &["date", "id"],
+        "homework" => &["course_id", "id", "homework_type"],
         "phyvlab" => &["course_id", "id"],
         _ => &["id"],
     };
@@ -393,6 +420,27 @@ pub enum Freshness {
     Expired,
     Missing,
 }
+pub fn validate_endpoint_url(name: &str, value: &str) -> Result<url::Url> {
+    let key = name.strip_prefix("endpoints.").unwrap_or(name);
+    let u = url::Url::parse(value).map_err(|_| Error::Usage("invalid endpoint URL".into()))?;
+    if !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(Error::Usage(
+            "endpoint must be an origin without credentials".into(),
+        ));
+    }
+    if key != "headcount" && (u.scheme() != "https" || u.port_or_known_default() != Some(443)) {
+        return Err(Error::SecureChannel);
+    }
+    if key == "headcount" && u.scheme() != "https" && u.as_str() != "http://yaya.csoci.com:2333/" {
+        return Err(Error::SecureChannel);
+    }
+    Ok(u)
+}
+
 pub fn freshness(dataset: &str, fetched_at: Option<i64>, now: i64) -> Freshness {
     let Some(t) = fetched_at else {
         return Freshness::Missing;
@@ -402,8 +450,10 @@ pub fn freshness(dataset: &str, fetched_at: Option<i64>, now: i64) -> Freshness 
         "grades" => (21600, 30 * 86400),
         "exams" => (21600, 7 * 86400),
         "card" => (600, 7 * 86400),
+        "mail" => (600, 7 * 86400),
         "calendar" => (7 * 86400, 180 * 86400),
         "rooms" => (21600, 14 * 86400),
+        "rooms_piano" => (300, 86400),
         "homework" => (1800, 7 * 86400),
         "phyvlab" | "phyvlab_courses" => (1800, 7 * 86400),
         "courseware" => (86400, 30 * 86400),

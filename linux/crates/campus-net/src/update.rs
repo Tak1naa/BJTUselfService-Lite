@@ -34,18 +34,28 @@ fn allows_github_url(url: &Url, allow_local_http: bool) -> bool {
     url.scheme() == "https" && ALLOWED_GITHUB_HOSTS.contains(&host)
 }
 
-fn build_client() -> Result<Client> {
-    Client::builder()
+fn build_client(total_timeout_secs: u64, bypass_proxy: bool) -> Result<Client> {
+    let builder = Client::builder()
         .redirect(redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("campus-bjtu/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| Error::Network)
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(total_timeout_secs))
+        .user_agent(concat!("campus-bjtu/", env!("CARGO_PKG_VERSION")));
+    let builder = if bypass_proxy {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    builder.build().map_err(|_| Error::Network)
 }
 
-async fn get_bounded(url: &str, max_bytes: usize, allow_local_http: bool) -> Result<Vec<u8>> {
-    let client = build_client()?;
+async fn get_bounded(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+    allow_local_http: bool,
+) -> Result<Vec<u8>> {
+    use futures_util::StreamExt;
     let mut current = Url::parse(url).map_err(|_| Error::SecureChannel)?;
     for _ in 0..8 {
         if !allows_github_url(&current, allow_local_http) {
@@ -77,11 +87,16 @@ async fn get_bounded(url: &str, max_bytes: usize, allow_local_http: bool) -> Res
         {
             return Err(Error::Rejected("release asset exceeds size limit"));
         }
-        let bytes = resp.bytes().await.map_err(|_| Error::Network)?;
-        if bytes.len() > max_bytes {
-            return Err(Error::Rejected("release asset exceeds size limit"));
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|_| Error::Network)?;
+            if out.len() + bytes.len() > max_bytes {
+                return Err(Error::Rejected("release asset exceeds size limit"));
+            }
+            out.extend_from_slice(&bytes);
         }
-        return Ok(bytes.to_vec());
+        return Ok(out);
     }
     Err(Error::Rejected("too many update redirects"))
 }
@@ -96,7 +111,8 @@ async fn check_latest_from(
     current_version: &str,
     allow_local_http: bool,
 ) -> Result<Option<ReleaseInfo>> {
-    let raw = get_bounded(api_url, MAX_METADATA_BYTES, allow_local_http).await?;
+    let client = build_client(30, allow_local_http)?;
+    let raw = get_bounded(&client, api_url, MAX_METADATA_BYTES, allow_local_http).await?;
     let text = String::from_utf8(raw).map_err(|_| Error::Malformed("github releases utf8"))?;
     let Some(latest) = latest_cli_release(&text)? else {
         return Ok(None);
@@ -118,13 +134,20 @@ async fn download_verified_with_policy(
     sums_asset: &ReleaseAsset,
     allow_local_http: bool,
 ) -> Result<Vec<u8>> {
-    let sums_bytes = get_bounded(&sums_asset.url, MAX_METADATA_BYTES, allow_local_http).await?;
+    let client = build_client(300, allow_local_http)?;
+    let sums_bytes = get_bounded(
+        &client,
+        &sums_asset.url,
+        MAX_METADATA_BYTES,
+        allow_local_http,
+    )
+    .await?;
     let sums_text =
         String::from_utf8(sums_bytes).map_err(|_| Error::Malformed("checksums utf8"))?;
     let expected =
         find_sha256(&sums_text, &asset.name).ok_or(Error::Malformed("release checksum missing"))?;
 
-    let payload = get_bounded(&asset.url, MAX_ASSET_BYTES, allow_local_http).await?;
+    let payload = get_bounded(&client, &asset.url, MAX_ASSET_BYTES, allow_local_http).await?;
     let actual = hex::encode(Sha256::digest(&payload));
     if actual != expected {
         return Err(Error::Rejected("release checksum mismatch"));
@@ -503,8 +526,9 @@ mod tests {
             )
             .mount(&server)
             .await;
+        let client = build_client(15, false).unwrap();
         assert!(matches!(
-            get_bounded(&format!("{}/evil", server.uri()), 1024, true).await,
+            get_bounded(&client, &format!("{}/evil", server.uri()), 1024, true).await,
             Err(Error::SecureChannel)
         ));
     }

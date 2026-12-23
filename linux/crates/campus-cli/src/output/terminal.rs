@@ -1,9 +1,9 @@
-use super::{cell, clean, columns, warnings};
-use crate::args::{Args, Card, Color, Command, Format, Rooms};
+use super::{cell, clean, clean_multiline, columns, warnings};
+use crate::args::{Args, Card, Color, Command, Format, PhyvlabAction, Rooms};
 use anstyle::{AnsiColor, RgbColor, Style};
 use campus_core::Error;
 use serde_json::{Value, json};
-use std::{ffi::OsString, io::IsTerminal};
+use std::{ffi::OsString, io::IsTerminal, sync::OnceLock};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy)]
@@ -19,10 +19,13 @@ const MUTED: Accent = Accent(RgbColor(157, 157, 157), AnsiColor::BrightBlack);
 
 impl Accent {
     fn style(self, bold: bool) -> Style {
-        let rgb = matches!(
-            std::env::var("COLORTERM").as_deref(),
-            Ok("truecolor" | "24bit")
-        );
+        static TRUECOLOR: OnceLock<bool> = OnceLock::new();
+        let rgb = *TRUECOLOR.get_or_init(|| {
+            matches!(
+                std::env::var("COLORTERM").as_deref(),
+                Ok("truecolor" | "24bit")
+            )
+        });
         let style = Style::new().fg_color(Some(if rgb { self.0.into() } else { self.1.into() }));
         if bold { style.bold() } else { style }
     }
@@ -203,7 +206,7 @@ pub(crate) fn friendly_error(error: &Error) -> String {
 }
 
 pub fn error(args: &Args, error: &Error) {
-    if args.json || matches!(args.format, Format::Json) {
+    if args.is_json() {
         let mut body = json!({"code":error.exit_code(),"message":error.to_string()});
         if let Error::CacheUnavailable(reason) = error {
             body["reason"] = json!(reason);
@@ -223,7 +226,23 @@ pub fn error(args: &Args, error: &Error) {
     if args.quiet {
         return;
     }
+    let is_download = matches!(
+        &args.command,
+        Command::Homework { action, .. } if action == "download"
+    ) || matches!(
+        &args.command,
+        Command::Mail { action, .. } if action == "download"
+    ) || matches!(
+        &args.command,
+        Command::Courseware { action, .. } if action == "get"
+    ) || matches!(
+        &args.command,
+        Command::Phyvlab {
+            action: Some(PhyvlabAction::Download { .. })
+        }
+    );
     let next = match (error, name) {
+        (Error::NoData, _) if is_download => return,
         (Error::CacheUnavailable(reason), "homework" | "courseware")
             if reason == "smart_legacy_http" =>
         {
@@ -359,6 +378,13 @@ pub fn render(args: &Args, value: &Value) {
         }
     ) {
         room_live(&table, data);
+    } else if matches!(
+        args.command,
+        Command::Rooms {
+            action: Rooms::Piano { .. }
+        }
+    ) {
+        room_piano(&table, records);
     } else if let Some(object) = data.as_object() {
         let current = crate::now();
         let overdue = name == "homework" && campus_core::parse::homework_is_overdue(data, current);
@@ -374,7 +400,12 @@ pub fn render(args: &Args, value: &Value) {
                 None,
                 (name == "homework" && key == "subStatus" && overdue).then_some(MUTED),
             ]);
-            rows.push(vec![field_label(key).to_owned(), text]);
+            let label = if name == "mail" && key == "attachments" {
+                "附件"
+            } else {
+                field_label(key)
+            };
+            rows.push(vec![label.to_owned(), text]);
         }
         table.print_accented(&["字段", "内容"], &rows, &accents);
     } else if records[0].is_object() {
@@ -601,7 +632,8 @@ fn present(key: &str, value: &Value) -> String {
         }
         .into(),
         ("is_read", Value::Bool(read)) => if *read { "已读" } else { "未读" }.into(),
-        ("content", Value::String(s)) => campus_core::parse::homework_text(s),
+        ("content", Value::String(s)) => clean_multiline(&campus_core::parse::homework_text(s)),
+        ("body_text" | "description" | "feedback_text", Value::String(s)) => clean_multiline(s),
         ("weighted_average" | "gpa", Value::Number(n)) => n
             .as_f64()
             .map_or_else(|| cell(value), |v| format!("{v:.3}")),
@@ -630,13 +662,21 @@ fn present(key: &str, value: &Value) -> String {
                     .join("，")
             }
         }
-        (_, Value::Array(items)) if items.iter().all(|v| v.get("file_name").is_some()) => {
+        (_, Value::Array(items))
+            if items
+                .iter()
+                .all(|v| v.get("file_name").is_some() || v.get("name").is_some()) =>
+        {
             if items.is_empty() {
                 "—".into()
             } else {
                 items
                     .iter()
-                    .filter_map(|v| v["file_name"].as_str())
+                    .filter_map(|v| {
+                        v.get("file_name")
+                            .or_else(|| v.get("name"))
+                            .and_then(Value::as_str)
+                    })
                     .map(clean)
                     .collect::<Vec<_>>()
                     .join("，")
@@ -678,7 +718,7 @@ impl Table {
             .enumerate()
             .map(|(i, min)| {
                 rows.iter()
-                    .map(|r| r[i].width())
+                    .map(|r| r[i].lines().map(UnicodeWidthStr::width).max().unwrap_or(0))
                     .max()
                     .unwrap_or(0)
                     .max(*min)
@@ -783,6 +823,11 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
     let mut line = String::new();
     let mut used = 0;
     for c in s.chars() {
+        if c == '\n' {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+            continue;
+        }
         let n = c.width().unwrap_or(0);
         if used + n > width && !line.is_empty() {
             lines.push(std::mem::take(&mut line));
@@ -867,4 +912,67 @@ fn room_live(table: &Table, data: &Value) {
             println!("统计时段  {} – {}", clean(start), clean(end));
         }
     }
+}
+
+fn room_piano(table: &Table, records: &[Value]) {
+    if records.is_empty() {
+        println!("暂无匹配的琴房或空闲时段。");
+        return;
+    }
+    let mut rows = Vec::with_capacity(records.len());
+    let mut accents = Vec::with_capacity(records.len());
+    for r in records {
+        let id = cell(&r["id"]);
+        let name = clean(r["name"].as_str().unwrap_or(""));
+        let room_label = if r["has_piano"].as_bool() == Some(true) {
+            format!("{id} {name} (配钢琴)")
+        } else {
+            format!("{id} {name}")
+        };
+        let hours = r["hours"].as_array();
+        let grid: String = (0..14)
+            .map(
+                |idx| match hours.and_then(|arr| arr.get(idx)).and_then(Value::as_u64) {
+                    Some(1) => '.',
+                    Some(2) => 'o',
+                    Some(3) => '#',
+                    Some(4) => 'x',
+                    _ => '?',
+                },
+            )
+            .collect();
+        let free_hours: Vec<String> = (0..14)
+            .filter(|&idx| hours.and_then(|arr| arr.get(idx)).and_then(Value::as_u64) == Some(1))
+            .map(|idx| format!("{:02}", idx + 8))
+            .collect();
+        let has_free = !free_hours.is_empty();
+        let free_text = if has_free {
+            free_hours.join(" ")
+        } else {
+            "无".into()
+        };
+        let rule = format!(
+            "单次<={}h 提前{}-{}天",
+            cell(&r["max_hour"]),
+            cell(&r["min_before"]),
+            cell(&r["max_before"])
+        );
+        rows.push(vec![room_label, cell(&r["date"]), grid, free_text, rule]);
+        accents.push(vec![
+            None,
+            None,
+            None,
+            Some(if has_free { GREEN } else { MUTED }),
+            None,
+        ]);
+    }
+    table.print_accented(
+        &["房间", "日期", "08–21点时段", "空闲整点", "预约规则"],
+        &rows,
+        &accents,
+    );
+    println!(". 空闲  o 申请  # 占用  x 锁定  │  8:00–22:00 每格 1 小时");
+    println!(
+        "在线预约  https://xshdzx.bjtu.edu.cn/hdzx_v4/order#/（需在学活系统单独激活账号与验证码）"
+    );
 }

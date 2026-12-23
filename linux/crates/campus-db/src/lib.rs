@@ -47,12 +47,17 @@ impl Database {
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(storage)?;
+        if version > 1 {
+            return Err(storage("database was created by a newer campus version"));
+        }
         if version == 0 {
             conn.pragma_update(None, "journal_mode", "WAL")
                 .map_err(storage)?;
         }
         let mut db = Self { conn };
-        db.migrate()?;
+        if version == 0 {
+            db.migrate()?;
+        }
         Ok(db)
     }
     pub fn memory() -> Result<Self> {
@@ -66,7 +71,10 @@ impl Database {
         Ok(db)
     }
     pub fn migrate(&mut self) -> Result<()> {
-        let tx = self.conn.transaction().map_err(storage)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
         let version: u32 = tx
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(storage)?;
@@ -76,6 +84,10 @@ impl Database {
         if version == 0 {
             tx.execute_batch(include_str!("../migrations/0001.sql"))
                 .map_err(storage)?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS change_event_account ON change_event(account_id, id);",
+            )
+            .map_err(storage)?;
             tx.pragma_update(None, "user_version", 1).map_err(storage)?;
         }
         tx.commit().map_err(storage)
@@ -103,20 +115,7 @@ impl Database {
         self.account(&p.student_id)
     }
     pub fn rows(&self, account: i64, dataset: &str) -> Result<Vec<Value>> {
-        let mut q = self
-            .conn
-            .prepare_cached(
-                "SELECT payload FROM dataset_row WHERE account_id=? AND dataset=? ORDER BY ordinal",
-            )
-            .map_err(storage)?;
-        let raw: Vec<String> = q
-            .query_map(params![account, dataset], |r| r.get(0))
-            .map_err(storage)?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(storage)?;
-        raw.into_iter()
-            .map(|s| serde_json::from_str(&s).map_err(storage))
-            .collect()
+        Self::rows_on(&self.conn, account, dataset)
     }
     pub fn grades(&self, account: i64) -> Result<Vec<campus_core::Grade>> {
         let mut q=self.conn.prepare_cached("SELECT course_name,course_code,teacher,term,score_raw,score_letter,score_value,credits_raw,credits,detail,ordinal FROM grade WHERE account_id=? ORDER BY ordinal").map_err(storage)?;
@@ -144,11 +143,61 @@ impl Database {
         .collect::<std::result::Result<_, _>>()
         .map_err(storage)
     }
+    fn rows_on(conn: &Connection, account: i64, dataset: &str) -> Result<Vec<Value>> {
+        let mut q = conn
+            .prepare_cached(
+                "SELECT payload FROM dataset_row WHERE account_id=? AND dataset=? ORDER BY ordinal",
+            )
+            .map_err(storage)?;
+        let raw: Vec<String> = q
+            .query_map(params![account, dataset], |r| r.get(0))
+            .map_err(storage)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(storage)?;
+        raw.into_iter()
+            .map(|s| serde_json::from_str(&s).map_err(storage))
+            .collect()
+    }
+    pub fn patch_rows(&mut self, account: i64, dataset: &str, rows: &[Value]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        tx.execute(
+            "DELETE FROM dataset_row WHERE account_id=? AND dataset=?",
+            params![account, dataset],
+        )
+        .map_err(storage)?;
+        {
+            let mut q = tx
+                .prepare_cached("INSERT INTO dataset_row VALUES (?,?,?,?)")
+                .map_err(storage)?;
+            for (i, v) in rows.iter().enumerate() {
+                q.execute(params![account, dataset, i as i64, v.to_string()])
+                    .map_err(storage)?;
+            }
+        }
+        tx.commit().map_err(storage)
+    }
     pub fn save(&mut self, account: i64, dataset: &str, rows: &[Value], now: i64) -> Result<usize> {
-        let old = self.rows(account, dataset)?;
-        let changes = detect_changes(&old, rows, |v| identity(dataset, v));
-        let tx = self.conn.transaction().map_err(storage)?;
+        use serde::Deserialize;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let old = Self::rows_on(&tx, account, dataset)?;
+        let mut change_count = 0usize;
         if old != rows {
+            let record_events = account > 0
+                && !dataset.starts_with("rooms:")
+                && !dataset.starts_with("rooms_piano:")
+                && dataset != "grade_types";
+            let changes = if record_events {
+                detect_changes(&old, rows, |v| identity(dataset, v))
+            } else {
+                Vec::new()
+            };
+            change_count = changes.len();
             tx.execute(
                 "DELETE FROM dataset_row WHERE account_id=? AND dataset=?",
                 params![account, dataset],
@@ -163,50 +212,93 @@ impl Database {
                         .map_err(storage)?;
                 }
             }
-            for c in changes.iter().filter(|_| account > 0) {
-                tx.execute("INSERT INTO change_event(account_id,dataset,kind,item_key,before_json,after_json,detected_at) VALUES (?,?,?,?,?,?,?)",params![account,dataset,c.kind,c.item_key,c.before.as_ref().map(Value::to_string),c.after.as_ref().map(Value::to_string),now]).map_err(storage)?;
+            if !changes.is_empty() {
+                let mut q = tx
+                    .prepare_cached("INSERT INTO change_event(account_id,dataset,kind,item_key,before_json,after_json,detected_at) VALUES (?,?,?,?,?,?,?)")
+                    .map_err(storage)?;
+                for c in &changes {
+                    q.execute(params![
+                        account,
+                        dataset,
+                        c.kind,
+                        c.item_key,
+                        c.before.as_ref().map(Value::to_string),
+                        c.after.as_ref().map(Value::to_string),
+                        now
+                    ])
+                    .map_err(storage)?;
+                }
             }
             // Indexed projections are updated in the same transaction as the canonical rows.
             match dataset {
                 "courses" => {
                     tx.execute("DELETE FROM course WHERE account_id=?", [account])
                         .map_err(storage)?;
+                    let mut q = tx
+                        .prepare_cached("INSERT INTO course(account_id,ordinal,course_code,name,teacher,location_index,weeks_raw,weeks_mask,place,is_selection) VALUES(?,?,?,?,?,?,?,?,?,?)")
+                        .map_err(storage)?;
                     for (i, v) in rows.iter().enumerate() {
-                        let c: campus_core::Course =
-                            serde_json::from_value(v.clone()).map_err(storage)?;
-                        tx.execute("INSERT INTO course(account_id,ordinal,course_code,name,teacher,location_index,weeks_raw,weeks_mask,place,is_selection) VALUES(?,?,?,?,?,?,?,?,?,?)",params![account,i as i64,c.course_code,c.name,c.teacher,c.location_index,c.weeks_raw,c.weeks_mask,c.place,c.is_selection]).map_err(storage)?;
+                        let c = campus_core::Course::deserialize(v).map_err(storage)?;
+                        q.execute(params![
+                            account,
+                            i as i64,
+                            c.course_code,
+                            c.name,
+                            c.teacher,
+                            c.location_index,
+                            c.weeks_raw,
+                            c.weeks_mask,
+                            c.place,
+                            c.is_selection
+                        ])
+                        .map_err(storage)?;
                     }
                 }
                 "grades" => {
                     tx.execute("DELETE FROM grade WHERE account_id=?", [account])
                         .map_err(storage)?;
+                    let mut q = tx
+                        .prepare_cached("INSERT INTO grade(account_id,ordinal,course_name,course_code,teacher,term,score_raw,score_letter,score_value,credits_raw,credits,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+                        .map_err(storage)?;
                     for (i, v) in rows.iter().enumerate() {
-                        let g: campus_core::Grade =
-                            serde_json::from_value(v.clone()).map_err(storage)?;
-                        tx.execute("INSERT INTO grade(account_id,ordinal,course_name,course_code,teacher,term,score_raw,score_letter,score_value,credits_raw,credits,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![account,i as i64,g.course_name,g.course_code,g.teacher,g.term,g.score_raw,g.score_letter,g.score_value,g.credits_raw,g.credits,g.detail]).map_err(storage)?;
+                        let g = campus_core::Grade::deserialize(v).map_err(storage)?;
+                        q.execute(params![
+                            account,
+                            i as i64,
+                            g.course_name,
+                            g.course_code,
+                            g.teacher,
+                            g.term,
+                            g.score_raw,
+                            g.score_letter,
+                            g.score_value,
+                            g.credits_raw,
+                            g.credits,
+                            g.detail
+                        ])
+                        .map_err(storage)?;
                     }
                 }
                 "exams" => {
                     tx.execute("DELETE FROM exam WHERE account_id=?", [account])
                         .map_err(storage)?;
+                    let mut q = tx
+                        .prepare_cached("INSERT INTO exam VALUES(?,?,?,?,?,?,?,?,?,?)")
+                        .map_err(storage)?;
                     for (i, v) in rows.iter().enumerate() {
-                        let e: campus_core::Exam =
-                            serde_json::from_value(v.clone()).map_err(storage)?;
-                        tx.execute(
-                            "INSERT INTO exam VALUES(?,?,?,?,?,?,?,?,?,?)",
-                            params![
-                                account,
-                                i as i64,
-                                e.exam_type,
-                                e.course_name,
-                                e.time_place_raw,
-                                e.status,
-                                e.detail,
-                                e.starts_at,
-                                e.ends_at,
-                                e.location
-                            ],
-                        )
+                        let e = campus_core::Exam::deserialize(v).map_err(storage)?;
+                        q.execute(params![
+                            account,
+                            i as i64,
+                            e.exam_type,
+                            e.course_name,
+                            e.time_place_raw,
+                            e.status,
+                            e.detail,
+                            e.starts_at,
+                            e.ends_at,
+                            e.location
+                        ])
                         .map_err(storage)?;
                     }
                 }
@@ -216,6 +308,9 @@ impl Database {
                         [account],
                     )
                     .map_err(storage)?;
+                    let mut q = tx
+                        .prepare_cached("INSERT INTO program_course_type VALUES(?,?,?)")
+                        .map_err(storage)?;
                     for v in rows {
                         let code = v["course_code"]
                             .as_str()
@@ -223,24 +318,24 @@ impl Database {
                         let kind = v["course_type"]
                             .as_str()
                             .ok_or(Error::Malformed("course type"))?;
-                        tx.execute(
-                            "INSERT INTO program_course_type VALUES(?,?,?)",
-                            params![account, code, kind],
-                        )
-                        .map_err(storage)?;
+                        q.execute(params![account, code, kind]).map_err(storage)?;
                     }
                 }
                 "calendar" => {
+                    tx.execute("DELETE FROM academic_week", [])
+                        .map_err(storage)?;
+                    let mut q = tx
+                        .prepare_cached("INSERT INTO academic_week VALUES(?,?,?) ON CONFLICT(term,week) DO UPDATE SET monday=excluded.monday")
+                        .map_err(storage)?;
                     for v in rows {
-                        let w: campus_core::AcademicWeek =
-                            serde_json::from_value(v.clone()).map_err(storage)?;
-                        tx.execute("INSERT INTO academic_week VALUES(?,?,?) ON CONFLICT(term,week) DO UPDATE SET monday=excluded.monday",params![w.term,w.week,w.monday]).map_err(storage)?;
+                        let w = campus_core::AcademicWeek::deserialize(v).map_err(storage)?;
+                        q.execute(params![w.term, w.week, w.monday])
+                            .map_err(storage)?;
                     }
                 }
                 "card" => {
                     if let Some(v) = rows.first() {
-                        let c: campus_core::Card =
-                            serde_json::from_value(v.clone()).map_err(storage)?;
+                        let c = campus_core::Card::deserialize(v).map_err(storage)?;
                         tx.execute(
                             "INSERT OR REPLACE INTO card_status VALUES(?,?,?,?,?)",
                             params![account, now, c.card_balance, c.net_fee, c.new_mail],
@@ -250,16 +345,20 @@ impl Database {
                 }
                 _ => {}
             }
-            tx.execute("DELETE FROM change_event WHERE account_id=? AND id NOT IN (SELECT id FROM change_event WHERE account_id=? ORDER BY id DESC LIMIT 100)",params![account,account]).map_err(storage)?;
+            if !changes.is_empty() {
+                tx.execute("DELETE FROM change_event WHERE account_id=? AND id NOT IN (SELECT id FROM change_event WHERE account_id=? ORDER BY id DESC LIMIT 100)",params![account,account]).map_err(storage)?;
+            }
         }
-        tx.execute(
-            "DELETE FROM card_status WHERE account_id=? AND fetched_at<?",
-            params![account, now - 90 * 86400],
-        )
-        .map_err(storage)?;
+        if dataset == "card" && account > 0 {
+            tx.execute(
+                "DELETE FROM card_status WHERE account_id=? AND fetched_at<?",
+                params![account, now - 90 * 86400],
+            )
+            .map_err(storage)?;
+        }
         tx.execute("INSERT INTO sync_state(account_id,dataset,last_attempt_at,last_success_at,last_status,last_reason) VALUES(?,?,?,?,'success',NULL) ON CONFLICT(account_id,dataset) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_success_at=excluded.last_success_at,last_status='success',last_reason=NULL",params![account,dataset,now,now]).map_err(storage)?;
         tx.commit().map_err(storage)?;
-        Ok(changes.len())
+        Ok(change_count)
     }
     pub fn failure(
         &self,

@@ -9,6 +9,22 @@ use campus_db::{Database, config::Config, paths::Paths};
 use serde_json::json;
 
 #[cfg(feature = "media")]
+fn persist_transport(
+    db: &Database,
+    transport: &campus_net::SchoolTransport,
+    vault: Option<campus_db::vault::Vault>,
+    paths: &Paths,
+    config: &Config,
+    account: i64,
+) -> Result<()> {
+    let vault = match vault {
+        Some(v) => v,
+        None => campus_sync::vault(paths, config)?,
+    };
+    campus_sync::save_transport(db, transport, &vault, account, now())
+}
+
+#[cfg(feature = "media")]
 pub(crate) fn download_target(output: Option<&std::path::Path>) -> std::path::PathBuf {
     output
         .map(std::path::Path::to_path_buf)
@@ -84,16 +100,7 @@ pub(crate) fn run(
         let id = id
             .as_deref()
             .ok_or_else(|| Error::Usage("homework submit ID --file PATH...".into()))?;
-        let data = homework_submit(
-            db,
-            paths,
-            config,
-            user,
-            id,
-            files,
-            content,
-            *yes || args.json,
-        )?;
+        let data = homework_submit(db, paths, config, user, id, files, content, *yes)?;
         emit(args, "transfer", Some(user), data)?;
         return Ok(0);
     }
@@ -206,7 +213,7 @@ pub(crate) fn courseware_download(
 ) -> Result<serde_json::Value> {
     let _lock = campus_db::paths::SyncLock::acquire(paths)?;
     let account = db.account(user)?;
-    let (transport, _) = campus_sync::load_transport(db, paths, config, Some(account))?;
+    let (transport, vault) = campus_sync::load_transport(db, paths, config, Some(account))?;
     let (course_id, item) = id.split_once(':').map_or((None, id), |(c, r)| (Some(c), r));
     let matches_course = |course: &serde_json::Value| {
         course_id.is_none_or(|c| parse::scalar(&course["id"]).as_deref() == Some(c))
@@ -224,7 +231,7 @@ pub(crate) fn courseware_download(
         .flat_map(|course| course["nodes"].as_array().into_iter().flatten())
         .find(|node| matches_resource(node))
         .cloned();
-    runtime()?.block_on(async {
+    let res = runtime()?.block_on(async {
         let fetcher = campus_net::fetch::Fetcher {
             transport: &transport,
         };
@@ -274,7 +281,13 @@ pub(crate) fn courseware_download(
         let path = unique_dest(dir, &mut used, &name);
         let size = session.fetcher.transport.download(url, &path).await?;
         Ok(json!({"path":path,"bytes":size}))
-    })
+    });
+    if res.is_ok() {
+        persist_transport(db, &transport, vault, paths, config, account)?;
+    } else {
+        let _ = persist_transport(db, &transport, vault, paths, config, account);
+    }
+    res
 }
 
 #[cfg(feature = "media")]
@@ -313,19 +326,25 @@ pub(crate) fn refresh_mail_detail(
 ) -> Result<serde_json::Value> {
     let _lock = campus_db::paths::SyncLock::acquire(paths)?;
     let account = db.account(user)?;
-    let (transport, _) = campus_sync::load_transport(db, paths, config, Some(account))?;
+    let (transport, vault) = campus_sync::load_transport(db, paths, config, Some(account))?;
     let mut cached = db.rows(account, "mail")?;
     let idx = cached
         .iter()
         .position(|v| v.get("id").and_then(parse::scalar).as_deref() == Some(id));
 
-    let msg = runtime()?.block_on(async {
+    let msg_res = runtime()?.block_on(async {
         let client = campus_net::mail::MailClient {
             transport: &transport,
         };
         let sid = client.ensure_session().await?;
         client.read_message(&sid, id).await
-    })?;
+    });
+    if msg_res.is_ok() {
+        persist_transport(db, &transport, vault, paths, config, account)?;
+    } else {
+        let _ = persist_transport(db, &transport, vault, paths, config, account);
+    }
+    let msg = msg_res?;
 
     if let Some(i) = idx
         && let Some(obj) = cached[i].as_object_mut()
@@ -336,7 +355,7 @@ pub(crate) fn refresh_mail_detail(
         obj.insert("body_text".into(), json!(msg.body_text));
         obj.insert("attachments".into(), json!(msg.attachments));
         let updated = cached[i].clone();
-        db.save(account, "mail", &cached, now())?;
+        db.patch_rows(account, "mail", &cached)?;
         return Ok(updated);
     }
     serde_json::to_value(&msg).map_err(|_| Error::Malformed("mail serialization"))
@@ -353,8 +372,8 @@ pub(crate) fn mail_download(
 ) -> Result<serde_json::Value> {
     let _lock = campus_db::paths::SyncLock::acquire(paths)?;
     let account = db.account(user)?;
-    let (transport, _) = campus_sync::load_transport(db, paths, config, Some(account))?;
-    runtime()?.block_on(async {
+    let (transport, vault) = campus_sync::load_transport(db, paths, config, Some(account))?;
+    let res = runtime()?.block_on(async {
         let client = campus_net::mail::MailClient {
             transport: &transport,
         };
@@ -373,7 +392,13 @@ pub(crate) fn mail_download(
             results.push(json!({"path": path, "bytes": bytes.len(), "name": att.name}));
         }
         Ok(json!(results))
-    })
+    });
+    if res.is_ok() {
+        persist_transport(db, &transport, vault, paths, config, account)?;
+    } else {
+        let _ = persist_transport(db, &transport, vault, paths, config, account);
+    }
+    res
 }
 
 #[cfg(feature = "media")]
@@ -386,7 +411,7 @@ pub(crate) fn refresh_homework_detail(
 ) -> Result<serde_json::Value> {
     let _lock = campus_db::paths::SyncLock::acquire(paths)?;
     let account = db.account(user)?;
-    let (transport, _) = campus_sync::load_transport(db, paths, config, Some(account))?;
+    let (transport, vault) = campus_sync::load_transport(db, paths, config, Some(account))?;
     let mut cached = db.rows(account, "homework")?;
     let idx = cached
         .iter()
@@ -405,7 +430,7 @@ pub(crate) fn refresh_homework_detail(
     let score = parse::scalar(&cached[idx]["stu_score"]).unwrap_or_default();
     let user_id = parse::scalar(&cached[idx]["user_id"]).unwrap_or_else(|| "0".into());
 
-    let (content, attachments, submitted) = runtime()?.block_on(async {
+    let detail_res = runtime()?.block_on(async {
         let fetcher = campus_net::fetch::Fetcher {
             transport: &transport,
         };
@@ -423,7 +448,13 @@ pub(crate) fn refresh_homework_detail(
             Vec::new()
         };
         Ok::<_, Error>((content, attachments, submitted))
-    })?;
+    });
+    if detail_res.is_ok() {
+        persist_transport(db, &transport, vault, paths, config, account)?;
+    } else {
+        let _ = persist_transport(db, &transport, vault, paths, config, account);
+    }
+    let (content, attachments, submitted) = detail_res?;
 
     if let Some(obj) = cached[idx].as_object_mut() {
         obj.insert("content".into(), json!(content));
@@ -431,7 +462,7 @@ pub(crate) fn refresh_homework_detail(
         obj.insert("submitted_attachments".into(), json!(submitted));
     }
     let updated = cached[idx].clone();
-    db.save(account, "homework", &cached, now())?;
+    db.patch_rows(account, "homework", &cached)?;
     Ok(updated)
 }
 
@@ -447,7 +478,7 @@ pub(crate) fn homework_download(
 ) -> Result<serde_json::Value> {
     let _lock = campus_db::paths::SyncLock::acquire(paths)?;
     let account = db.account(user)?;
-    let (transport, _) = campus_sync::load_transport(db, paths, config, Some(account))?;
+    let (transport, vault) = campus_sync::load_transport(db, paths, config, Some(account))?;
     let cached = db.rows(account, "homework")?;
     let hw = cached
         .iter()
@@ -461,7 +492,7 @@ pub(crate) fn homework_download(
     let score = parse::scalar(&hw["stu_score"]).unwrap_or_default();
     let user_id = parse::scalar(&hw["user_id"]).unwrap_or_else(|| "0".into());
 
-    runtime()?.block_on(async {
+    let res = runtime()?.block_on(async {
         let fetcher = campus_net::fetch::Fetcher {
             transport: &transport,
         };
@@ -515,7 +546,13 @@ pub(crate) fn homework_download(
             results.push(json!({"kind":"submitted","path":path,"bytes":bytes}));
         }
         Ok(json!(results))
-    })
+    });
+    if res.is_ok() {
+        persist_transport(db, &transport, vault, paths, config, account)?;
+    } else {
+        let _ = persist_transport(db, &transport, vault, paths, config, account);
+    }
+    res
 }
 
 #[cfg(feature = "media")]
@@ -588,8 +625,8 @@ pub(crate) fn homework_submit(
         }
     }
 
-    let (transport, _) = campus_sync::load_transport(db, paths, config, Some(account))?;
-    runtime()?.block_on(async {
+    let (transport, vault) = campus_sync::load_transport(db, paths, config, Some(account))?;
+    let submit_res = runtime()?.block_on(async {
         let fetcher = campus_net::fetch::Fetcher {
             transport: &transport,
         };
@@ -600,12 +637,18 @@ pub(crate) fn homework_submit(
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
             .collect();
         context.submit_homework(&hw, content, &refs).await
-    })?;
+    });
+    if submit_res.is_ok() {
+        persist_transport(db, &transport, vault, paths, config, account)?;
+    } else {
+        let _ = persist_transport(db, &transport, vault, paths, config, account);
+    }
+    submit_res?;
 
     if let Some(obj) = cached[idx].as_object_mut() {
         obj.insert("subStatus".into(), json!("已提交"));
     }
-    db.save(account, "homework", &cached, now())?;
+    db.patch_rows(account, "homework", &cached)?;
     let uploaded_names: Vec<&str> = payloads.iter().map(|(n, _)| n.as_str()).collect();
     Ok(json!({
         "id": id,

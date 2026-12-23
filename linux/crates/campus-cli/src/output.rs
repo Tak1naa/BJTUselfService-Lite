@@ -68,6 +68,24 @@ pub(crate) fn clean(s: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
+pub(crate) fn clean_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
 pub(crate) fn cell(v: &Value) -> String {
     clean(&match v {
         Value::String(s) => s.clone(),
@@ -76,7 +94,7 @@ pub(crate) fn cell(v: &Value) -> String {
     })
 }
 pub fn render(args: &Args, value: &Value) -> Result<()> {
-    if args.json || matches!(args.format, Format::Json) {
+    if args.is_json() {
         println!(
             "{}",
             serde_json::to_string(value).map_err(|_| Error::Malformed("output JSON"))?
@@ -195,5 +213,8 @@ mod tests {
     #[test]
     fn terminal_escape_is_removed() {
         assert!(!clean("\x1b[31m\n").contains('\x1b'));
+        let ml = clean_multiline("\x1b[31m第一行\r\n第二行\r第三行");
+        assert!(!ml.contains('\x1b'));
+        assert_eq!(ml.lines().count(), 3);
     }
 }

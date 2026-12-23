@@ -100,15 +100,21 @@ impl ServerCertVerifier for BjtuIntermediateVerifier {
 }
 
 fn bjtu_tls_config() -> Result<rustls::ClientConfig> {
-    let verifier = Arc::new(BjtuIntermediateVerifier::new()?);
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::Network)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(cfg)
+    static TLS: std::sync::OnceLock<std::result::Result<rustls::ClientConfig, ()>> =
+        std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let verifier = Arc::new(BjtuIntermediateVerifier::new().map_err(|_| ())?);
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ())?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(cfg)
+    })
+    .clone()
+    .map_err(|()| Error::Network)
 }
 
 fn default_phyvlab() -> Url {
@@ -117,6 +123,10 @@ fn default_phyvlab() -> Url {
 
 fn default_mail() -> Url {
     "https://mail.bjtu.edu.cn/".parse().unwrap()
+}
+
+fn default_xshdzx() -> Url {
+    "https://xshdzx.bjtu.edu.cn/".parse().unwrap()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,10 +141,14 @@ pub struct Endpoints {
     pub phyvlab: Url,
     #[serde(default = "default_mail")]
     pub mail: Url,
+    #[serde(default = "default_xshdzx")]
+    pub xshdzx: Url,
     #[serde(skip)]
     pub legacy_homework: bool,
     #[serde(skip)]
     pub legacy_courseware: bool,
+    #[serde(skip)]
+    pub bypass_proxy: bool,
     #[serde(skip)]
     test_http: bool,
 }
@@ -149,8 +163,10 @@ impl Default for Endpoints {
             headcount: "http://yaya.csoci.com:2333/".parse().unwrap(),
             phyvlab: default_phyvlab(),
             mail: default_mail(),
+            xshdzx: default_xshdzx(),
             legacy_homework: false,
             legacy_courseware: false,
+            bypass_proxy: true,
             test_http: false,
         }
     }
@@ -186,6 +202,7 @@ impl Endpoints {
             "headcount" => self.headcount = u,
             "phyvlab" => self.phyvlab = u,
             "mail" => self.mail = u,
+            "xshdzx" => self.xshdzx = u,
             _ => return Err(Error::Usage("unknown endpoint".into())),
         }
         Ok(())
@@ -239,9 +256,11 @@ impl Endpoints {
             smart: u.clone(),
             headcount: u.clone(),
             phyvlab: u.clone(),
-            mail: u,
+            mail: u.clone(),
+            xshdzx: u,
             legacy_homework: false,
             legacy_courseware: false,
+            bypass_proxy: true,
             test_http: true,
         }
     }
@@ -274,6 +293,7 @@ pub struct Reply {
     pub status: u16,
     pub url: Url,
     pub location: Option<String>,
+    pub content_type: Option<String>,
     pub bytes: Vec<u8>,
 }
 impl Reply {
@@ -352,12 +372,10 @@ impl SchoolTransport {
             .map(Ok::<_, std::io::Error>);
         let store = CookieStore::from_cookies(cookies, false)
             .map_err(|_| Error::Malformed("school cookies"))?;
-        let endpoints = Endpoints {
-            smart: crate::legacy_homework::ORIGIN
-                .parse()
-                .expect("fixed legacy URL"),
-            ..Endpoints::default()
-        };
+        let mut endpoints = self.endpoints.clone();
+        endpoints.smart = crate::legacy_homework::ORIGIN
+            .parse()
+            .expect("fixed legacy URL");
         Self::build(endpoints, store, Some(scope))
     }
     fn build(
@@ -367,6 +385,7 @@ impl SchoolTransport {
     ) -> Result<Self> {
         let jar = Arc::new(CookieStoreMutex::new(store));
         let tls = bjtu_tls_config()?;
+        let bypass_proxy = endpoints.bypass_proxy;
         let builder = || {
             let client = Client::builder()
                 .use_preconfigured_tls(tls.clone())
@@ -376,7 +395,7 @@ impl SchoolTransport {
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(30));
-            if legacy_scope.is_some() {
+            if bypass_proxy {
                 client.no_proxy()
             } else {
                 client
@@ -410,7 +429,21 @@ impl SchoolTransport {
         let store = self.jar.lock().map_err(|_| Error::Network)?;
         let mut cookies = store.iter_unexpired().collect::<Vec<_>>();
         // A stable order keeps the sealed jar byte-identical when nothing changed.
-        cookies.sort_by_cached_key(|c| serde_json::to_string(c).unwrap_or_default());
+        cookies.sort_by(|a, b| {
+            let ka = (
+                a.domain.as_cow().unwrap_or_default(),
+                a.path.as_ref(),
+                a.name(),
+                a.value(),
+            );
+            let kb = (
+                b.domain.as_cow().unwrap_or_default(),
+                b.path.as_ref(),
+                b.name(),
+                b.value(),
+            );
+            ka.cmp(&kb)
+        });
         serde_json::to_vec(&cookies).map_err(|_| Error::Malformed("cookie serialization"))
     }
     pub fn clear(&self) {
@@ -435,6 +468,10 @@ impl SchoolTransport {
                     1
                 } else if same_origin(url, &self.endpoints.smart) {
                     5
+                } else if same_origin(url, &self.endpoints.mail)
+                    || same_origin(url, &self.endpoints.phyvlab)
+                {
+                    4
                 } else {
                     2
                 };
@@ -502,7 +539,12 @@ impl SchoolTransport {
             }
             let response = match req.send().await {
                 Ok(response) => response,
-                Err(_) if method == Method::GET && form.is_none() && !transport_retried => {
+                Err(err)
+                    if method == Method::GET
+                        && form.is_none()
+                        && !transport_retried
+                        && !err.is_timeout() =>
+                {
                     transport_retried = true;
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue;
@@ -524,6 +566,15 @@ impl SchoolTransport {
         url: Url,
         build: impl FnOnce(&Client, &Url) -> reqwest::RequestBuilder,
     ) -> Result<Reply> {
+        self.phyvlab_send_limited(url, 16 * 1024 * 1024, build)
+            .await
+    }
+    pub(crate) async fn phyvlab_send_limited(
+        &self,
+        url: Url,
+        max_bytes: u64,
+        build: impl FnOnce(&Client, &Url) -> reqwest::RequestBuilder,
+    ) -> Result<Reply> {
         if !self.endpoints.phyvlab_allowed(&url) {
             return Err(Error::SecureChannel);
         }
@@ -534,7 +585,7 @@ impl SchoolTransport {
             .send()
             .await
             .map_err(|_| Error::Network)?;
-        read_reply(url, response).await
+        read_reply_limited(url, response, max_bytes).await
     }
     pub async fn get(&self, url: Url) -> Result<Reply> {
         self.follow(url, false).await
@@ -603,7 +654,11 @@ impl SchoolTransport {
         {
             return Err(Error::SecureChannel);
         }
-        self.once(Method::GET, url, None, false, session).await
+        let reply = self.once(Method::GET, url, None, false, session).await?;
+        if (300..400).contains(&reply.status) {
+            return Err(Error::SessionExpired);
+        }
+        Ok(reply)
     }
     pub(crate) fn is_legacy(&self) -> bool {
         self.legacy_scope.is_some()
@@ -666,7 +721,11 @@ impl SchoolTransport {
             .send()
             .await
             .map_err(|_| Error::Network)?;
-        read_reply(url, response).await
+        let reply = read_reply(url, response).await?;
+        if (300..400).contains(&reply.status) {
+            return Err(Error::SessionExpired);
+        }
+        Ok(reply)
     }
     pub async fn smart_post(&self, url: Url, session: &str) -> Result<Reply> {
         if self.legacy_courseware() {
@@ -674,7 +733,7 @@ impl SchoolTransport {
                 return Err(Error::SecureChannel);
             }
             let referer = "http://123.121.147.7:88/ve/back/coursePlatform/coursePlatform.shtml";
-            return self
+            let reply = self
                 .request(
                     Method::POST,
                     url,
@@ -683,7 +742,12 @@ impl SchoolTransport {
                     None,
                     Some(referer),
                 )
-                .await;
+                .await?;
+            return if (300..400).contains(&reply.status) {
+                Err(Error::SessionExpired)
+            } else {
+                Ok(reply)
+            };
         }
         if !self.endpoints.secure(&url)
             || !same_origin(&url, &self.endpoints.smart)
@@ -691,14 +755,19 @@ impl SchoolTransport {
         {
             return Err(Error::SecureChannel);
         }
-        self.once(
-            Method::POST,
-            url,
-            Some(&BTreeMap::new()),
-            false,
-            Some(session),
-        )
-        .await
+        let reply = self
+            .once(
+                Method::POST,
+                url,
+                Some(&BTreeMap::new()),
+                false,
+                Some(session),
+            )
+            .await?;
+        if (300..400).contains(&reply.status) {
+            return Err(Error::SessionExpired);
+        }
+        Ok(reply)
     }
     pub async fn smart_follow(&self, mut url: Url) -> Result<Reply> {
         for _ in 0..12 {
@@ -743,7 +812,13 @@ impl SchoolTransport {
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none();
-        if !is_calendar && !is_headcount {
+        let is_xshdzx = same_origin(&url, &self.endpoints.xshdzx)
+            && self.endpoints.secure(&url)
+            && matches!(
+                url.path(),
+                "/hdzx_v4/data/getdata" | "/hdzx_v4/order/getroomtables"
+            );
+        if !is_calendar && !is_headcount && !is_xshdzx {
             return Err(Error::SecureChannel);
         }
         self.once(Method::GET, url, None, true, None).await
@@ -785,7 +860,7 @@ impl SchoolTransport {
             .await
             .map_err(|_| Error::Network)?;
         let status = response.status().as_u16();
-        if status == 401 || status == 403 {
+        if status == 401 || status == 403 || (300..400).contains(&status) {
             return Err(Error::SessionExpired);
         }
         read_reply(url, response).await
@@ -848,7 +923,7 @@ impl SchoolTransport {
             if content_type.starts_with("text/html") && !disposition.contains("attachment") {
                 return Err(Error::SessionExpired);
             }
-            let reply = read_reply(url, response).await?;
+            let reply = read_reply_limited(url, response, 100 * 1024 * 1024).await?;
             return Ok(reply.bytes);
         }
         Err(Error::Rejected("mail attachment redirect limit"))
@@ -856,13 +931,21 @@ impl SchoolTransport {
 }
 
 async fn read_reply(url: Url, response: reqwest::Response) -> Result<Reply> {
+    read_reply_limited(url, response, 16 * 1024 * 1024).await
+}
+
+async fn read_reply_limited(url: Url, response: reqwest::Response, max: u64) -> Result<Reply> {
     let status = response.status().as_u16();
     let location = response
         .headers()
         .get(header::LOCATION)
         .and_then(|s| s.to_str().ok())
         .map(str::to_owned);
-    let max = 16 * 1024 * 1024;
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|s| s.to_str().ok())
+        .map(str::to_owned);
     if response.content_length().is_some_and(|n| n > max) {
         return Err(Error::Malformed("response too large"));
     }
@@ -880,6 +963,7 @@ async fn read_reply(url: Url, response: reqwest::Response) -> Result<Reply> {
         status,
         url,
         location,
+        content_type,
         bytes,
     })
 }

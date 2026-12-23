@@ -181,8 +181,14 @@ pub struct PhyVlabFinalizationForm {
     pub statement: Option<String>,
 }
 
-fn sel(s: &str) -> Selector {
-    Selector::parse(s).expect("constant CSS selector")
+fn sel(s: &'static str) -> Selector {
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, Selector>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(s)
+        .or_insert_with(|| Selector::parse(s).expect("constant CSS selector"))
+        .clone()
 }
 
 fn clean_text(raw: &str) -> String {
@@ -199,7 +205,7 @@ fn elem_text(e: ElementRef<'_>) -> String {
 fn date_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s+[^\d\s]+)?\s+(\d{1,2}):(\d{2})").unwrap()
+        Regex::new(r"(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*[^\d\s]+)?\s+(\d{1,2}):(\d{2})").unwrap()
     })
 }
 
@@ -211,8 +217,8 @@ fn weekday_regex() -> &'static Regex {
 }
 
 pub fn resolve_origin_url(base: &str, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('#') {
+    let trimmed = raw.trim().split('#').next().unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
     let origin = Url::parse(base).ok()?;
@@ -223,7 +229,7 @@ pub fn resolve_origin_url(base: &str, raw: &str) -> Option<String> {
     let same = target.scheme() == origin.scheme()
         && target.host_str() == origin.host_str()
         && target.port_or_known_default() == origin.port_or_known_default();
-    let secure = target.scheme() == "https" && target.port_or_known_default() == Some(443)
+    let secure = target.scheme() == "https"
         || (origin.scheme() == "http" && origin.host_str() == Some("127.0.0.1"));
     (same && secure).then(|| target.to_string())
 }
@@ -278,13 +284,25 @@ pub fn login_requires_captcha(html: &str) -> bool {
         || html.contains("/login/captcha_verify.php")
 }
 
+fn captcha_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"initAlicom4\s*\(\s*\{\s*captchaId\s*:\s*['"]([a-fA-F0-9]{32})['"]"#).unwrap()
+    })
+}
+
+fn login_requires_captcha_doc(doc: &Html, html: &str) -> bool {
+    doc.select(&sel("form#login #aliyun-captcha-element"))
+        .next()
+        .is_some()
+        || html.contains("/login/captcha_verify.php")
+}
+
 pub fn parse_captcha_id(html: &str) -> Option<String> {
     if !login_requires_captcha(html) {
         return None;
     }
-    let re =
-        Regex::new(r#"initAlicom4\s*\(\s*\{\s*captchaId\s*:\s*['"]([a-fA-F0-9]{32})['"]"#).unwrap();
-    re.captures(html).map(|c| c[1].to_string())
+    captcha_id_regex().captures(html).map(|c| c[1].to_string())
 }
 
 pub fn parse_login_form(html: &str, origin: &str) -> Result<PhyVlabLoginForm> {
@@ -322,8 +340,10 @@ pub fn parse_login_form(html: &str, origin: &str) -> Result<PhyVlabLoginForm> {
     if fields.get("logintoken").is_none_or(|v| v.trim().is_empty()) {
         return Err(Error::Malformed("phyvlab logintoken"));
     }
-    let requires_captcha = login_requires_captcha(html);
-    let captcha_id = parse_captcha_id(html);
+    let requires_captcha = login_requires_captcha_doc(&doc, html);
+    let captcha_id = requires_captcha
+        .then(|| captcha_id_regex().captures(html).map(|c| c[1].to_string()))
+        .flatten();
     if requires_captcha && captcha_id.is_none() {
         return Err(Error::Malformed("phyvlab captcha id"));
     }
@@ -387,10 +407,10 @@ pub fn parse_courses(html: &str, origin: &str) -> Result<Vec<PhyVlabCourse>> {
         else {
             continue;
         };
-        let link = card.select(&sel("a.aalink.coursename")).next().or_else(|| {
-            card.select(&sel("[data-region='course-content'] > a"))
-                .next()
-        });
+        let link = card
+            .select(&sel("a.aalink.coursename"))
+            .next()
+            .or_else(|| card.select(&sel("a[href*='/course/view.php']")).next());
         let Some(link) = link else {
             continue;
         };
@@ -407,6 +427,8 @@ pub fn parse_courses(html: &str, origin: &str) -> Result<Vec<PhyVlabCourse>> {
             .next()
             .map(elem_text)
             .unwrap_or_default();
+        static PCT_RE: OnceLock<Regex> = OnceLock::new();
+        let pct_re = PCT_RE.get_or_init(|| Regex::new(r"(\d{1,3})(?:\.\d+)?\s*%").unwrap());
         let progress = card
             .select(&sel(".progress-text"))
             .next()
@@ -415,11 +437,15 @@ pub fn parse_courses(html: &str, origin: &str) -> Result<Vec<PhyVlabCourse>> {
                     .next()
                     .and_then(|s| elem_text(s).parse::<u8>().ok())
                     .or_else(|| {
-                        let digits: String = elem_text(node)
-                            .chars()
-                            .filter(char::is_ascii_digit)
-                            .collect();
-                        digits.parse::<u8>().ok()
+                        let raw = elem_text(node);
+                        pct_re
+                            .captures(&raw)
+                            .and_then(|c| c[1].parse::<u8>().ok())
+                            .or_else(|| {
+                                raw.split(|c: char| !c.is_ascii_digit())
+                                    .find(|s| !s.is_empty())
+                                    .and_then(|s| s.parse::<u8>().ok())
+                            })
                     })
             })
             .unwrap_or(0)
@@ -732,15 +758,21 @@ pub fn parse_assignment_page(
 
     let submission_date_candidate =
         row_value(&["最后修改", "Last modified", "提交时间", "Submitted"]);
-    let numeric_grade_re =
-        Regex::new(r"(?i)成绩\s*([0-9]+(?:\.[0-9]+)?\s*/\s*[0-9]+(?:\.[0-9]+)?)").unwrap();
+    static NUMERIC_GRADE_RE: OnceLock<Regex> = OnceLock::new();
+    let numeric_grade_re = NUMERIC_GRADE_RE.get_or_init(|| {
+        Regex::new(r"(?i)成绩\s*([0-9]+(?:\.[0-9]+)?\s*/\s*[0-9]+(?:\.[0-9]+)?)").unwrap()
+    });
+    let grading_area_text = first_detail_text(
+        &doc,
+        ".feedback, .gradinginfo, .gradefordisplay, [data-region='grade'], .submissionstatustable",
+    );
     let numeric_grade = labeled_values
         .iter()
         .find_map(|(_, v)| numeric_grade_re.captures(v).map(|c| c[1].to_string()))
         .or_else(|| {
-            numeric_grade_re
-                .captures(&body_text)
-                .map(|c| c[1].to_string())
+            grading_area_text
+                .as_deref()
+                .and_then(|txt| numeric_grade_re.captures(txt).map(|c| c[1].to_string()))
         });
     let grading_status = row_value(&["批改状态", "Grading status", "评分状态"])
         .or_else(|| row_value(&["批改成绩", "Graded"]).filter(|_| numeric_grade.is_none()));
@@ -781,10 +813,11 @@ pub fn parse_assignment_page(
         }
     }
 
+    let explicit_unsubmitted = status_indicates_unsubmitted(&submission_status);
     let submission_date = submission_date_candidate.filter(|_| {
-        activity.completed
-            || !submitted_files.is_empty()
+        !submitted_files.is_empty()
             || status_indicates_submission(&submission_status)
+            || (!explicit_unsubmitted && activity.completed)
     });
 
     let form = doc.select(&sel("form")).find(|form| {
@@ -1053,7 +1086,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn first_detail_text(doc: &Html, selector: &str) -> Option<String> {
+fn first_detail_text(doc: &Html, selector: &'static str) -> Option<String> {
     doc.select(&sel(selector))
         .map(elem_text)
         .find(|s| !s.is_empty())
@@ -1451,9 +1484,23 @@ pub fn parse_events(html: &str, origin: &str) -> Vec<PhyVlabEvent> {
     events
 }
 
+fn status_indicates_unsubmitted(value: &str) -> bool {
+    let status = value.trim().to_ascii_lowercase();
+    status.contains("未提交")
+        || status.contains("尚未提交")
+        || status.contains("没有提交")
+        || status.contains("not submitted")
+        || status.contains("nothing has been submitted")
+        || status.contains("no files submitted")
+        || status.contains("no attempt")
+}
+
 fn status_indicates_submission(value: &str) -> bool {
     let status = value.trim().to_ascii_lowercase();
-    status.contains("已提交") || (status.contains("submitted") && !status.contains("not submitted"))
+    if status_indicates_unsubmitted(&status) {
+        return false;
+    }
+    status.contains("已提交") || status.contains("submitted")
 }
 
 pub fn detail_has_submission(detail: &PhyVlabAssignmentDetail) -> bool {
@@ -1474,8 +1521,7 @@ pub fn detail_submission_state(detail: &PhyVlabAssignmentDetail) -> Option<bool>
     if detail_has_submission(detail) {
         return Some(true);
     }
-    if status.contains("未提交") || status.contains("not submitted") || status.contains("没有提交")
-    {
+    if status_indicates_unsubmitted(&status) {
         return Some(false);
     }
     None
@@ -1515,11 +1561,21 @@ pub fn activity_status_label(activity: &PhyVlabActivity, now: i64) -> &'static s
         if detail.is_draft || detail.can_finalize {
             return "草稿 · 待最终提交";
         }
-        if detail_has_submission(detail) {
-            return match (activity.due_timestamp, detail.submission_date_timestamp) {
-                (Some(due), Some(sub)) if sub > due => "逾期提交",
-                _ => "已提交",
-            };
+        match detail_submission_state(detail) {
+            Some(true) => {
+                return match (activity.due_timestamp, detail.submission_date_timestamp) {
+                    (Some(due), Some(sub)) if sub > due => "逾期提交",
+                    _ => "已提交",
+                };
+            }
+            Some(false) => {
+                return match activity.due_timestamp {
+                    None => "未提交",
+                    Some(due) if now < due => "待提交",
+                    Some(_) => "已逾期",
+                };
+            }
+            None => {}
         }
     }
     if activity.completed {

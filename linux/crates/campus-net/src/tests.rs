@@ -413,10 +413,17 @@ async fn public_client_never_sends_school_cookie() {
         .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
         .mount(&server)
         .await;
-    let t = SchoolTransport::new(Endpoints::for_test(&server.uri()), None).unwrap();
+    let mut ep = Endpoints::for_test(&server.uri());
+    ep.calendar = "http://127.0.0.1:9/".parse().unwrap();
+    let t = SchoolTransport::new(ep, None).unwrap();
     t.get(format!("{}/cookie", server.uri()).parse().unwrap())
         .await
         .unwrap();
+    assert!(matches!(
+        t.public(format!("{}/hdzx_v4/admin", server.uri()).parse().unwrap())
+            .await,
+        Err(campus_core::Error::SecureChannel)
+    ));
     t.public(format!("{}/api/classnum/", server.uri()).parse().unwrap())
         .await
         .unwrap();
@@ -454,4 +461,63 @@ async fn room_view_uses_default_semester_and_first_page() {
     assert!(!rows.is_empty());
     let requests = server.received_requests().await.unwrap();
     assert!(requests[0].url.query_pairs().all(|(k, _)| k != "zxjxjhh"));
+}
+
+#[tokio::test]
+async fn xshdzx_piano_rooms_fetches_without_school_cookie() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/cookie"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("set-cookie", "school_sid=secret; Path=/"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/hdzx_v4/data/getdata"))
+        .and(query_param("page", "order"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"room":{"roomList":[404,414,301],"rooms":{"404":{"id":404,"name":"单技琴房1","type":1,"max_hour":2,"min_before":1,"max_before":15},"414":{"id":414,"name":"单技琴房11","type":1,"max_hour":2,"min_before":1,"max_before":15},"301":{"id":301,"name":"多功能厅","type":2,"max_hour":14,"min_before":5,"max_before":15}}}}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/hdzx_v4/order/getroomtables"))
+        .and(query_param("start_date", "2026-12-23"))
+        .and(query_param("end_date", "2026-12-23"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"dateList":["2026-12-23"],"roomList":[404,414,301],"roomTables":{"2026-12-23_404":{"date":"2026-12-23","room_id":404,"hourTable":{"8":1,"9":3}},"2026-12-23_414":{"date":"2026-12-23","room_id":414,"hourTable":{"8":3,"14":1}}}}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut ep = Endpoints::for_test(&server.uri());
+    ep.calendar = "http://127.0.0.1:9/".parse().unwrap();
+    let t = SchoolTransport::new(ep, None).unwrap();
+    t.get(format!("{}/cookie", server.uri()).parse().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        t.public(format!("{}/hdzx_v4/admin", server.uri()).parse().unwrap())
+            .await,
+        Err(campus_core::Error::SecureChannel)
+    ));
+    let rooms = fetch::Fetcher { transport: &t }
+        .piano_rooms("2026-12-23", "2026-12-23", false)
+        .await
+        .unwrap();
+    assert_eq!(rooms.len(), 2);
+    assert_eq!(rooms[0].name, "单技琴房1");
+    assert_eq!(rooms[0].hours[0], 1);
+    assert!(rooms[1].has_piano);
+    assert_eq!(rooms[1].hours[6], 1);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|req| !req.headers.contains_key("cookie"))
+    );
 }

@@ -27,6 +27,12 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Command,
 }
+impl Args {
+    #[allow(dead_code)]
+    pub fn is_json(&self) -> bool {
+        self.json || matches!(self.format, Format::Json)
+    }
+}
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Format {
     Table,
@@ -232,8 +238,10 @@ pub enum Auth {
         user: Option<String>,
         #[arg(long)]
         password_stdin: bool,
+        /// 登录后不保存密码到本机密钥库
         #[arg(long)]
         no_remember: bool,
+        /// 登录后保存密码到本机密钥库（默认开启）
         #[arg(long)]
         remember: bool,
         #[arg(long)]
@@ -293,6 +301,21 @@ pub enum Rooms {
         #[arg(long)]
         min_cap: Option<u32>,
     },
+    /// 查询学生活动中心空闲琴房（xshdzx.bjtu.edu.cn，免登录）
+    Piano {
+        /// 查询日期，格式 YYYY-MM-DD（默认今天，支持未来 15 天内）
+        #[arg(long)]
+        date: Option<String>,
+        /// 筛选指定整点空闲的房间，例如 14 或 now
+        #[arg(long)]
+        at: Option<String>,
+        /// 仅显示仍有空闲时段的房间
+        #[arg(long)]
+        free: bool,
+        /// 显示学活全部场地（默认仅显示单技琴房 404–415）
+        #[arg(long)]
+        all: bool,
+    },
     Buildings,
 }
 #[derive(Subcommand, Debug)]
@@ -347,8 +370,10 @@ pub enum PhyvlabAction {
         user: Option<String>,
         #[arg(long)]
         password_stdin: bool,
+        /// 登录后不保存密码到本机密钥库
         #[arg(long)]
         no_remember: bool,
+        /// 登录后保存密码到本机密钥库（默认开启）
         #[arg(long)]
         remember: bool,
         #[arg(long)]

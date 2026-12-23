@@ -45,11 +45,18 @@ fn now() -> i64 {
     }
     jiff::Timestamp::now().as_second()
 }
-fn runtime() -> Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(campus_db::storage)
+fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(Error::Storage(msg.clone())),
+    }
 }
 fn from_rows<T: serde::de::DeserializeOwned>(rows: Vec<Value>) -> Result<Vec<T>> {
     rows.into_iter()
@@ -167,7 +174,7 @@ fn run(args: &Args) -> Result<u8> {
             "zsh" => include_str!(concat!(env!("OUT_DIR"), "/_campus")),
             _ => include_str!(concat!(env!("OUT_DIR"), "/campus.fish")),
         };
-        if args.json || matches!(args.format, Format::Json) {
+        if args.is_json() {
             output::render(
                 args,
                 &output::envelope(
@@ -186,7 +193,7 @@ fn run(args: &Args) -> Result<u8> {
     }
     let paths = Paths::discover()?;
     let mut config = Config::load(&paths.config.join("config"))?;
-    if !args.offline {
+    if !args.offline && !args.quiet && !args.is_json() {
         let dataset_requested = |target| match &args.command {
             Command::Homework { action, .. } => {
                 target == "homework" && !matches!(action.as_str(), "download" | "submit")
@@ -199,18 +206,17 @@ fn run(args: &Args) -> Result<u8> {
                 datasets_override,
                 action: None,
                 ..
-            } => datasets_override
-                .as_deref()
-                .unwrap_or(datasets)
-                .split(',')
-                .any(|dataset| dataset == target),
+            } => {
+                let raw = datasets_override.as_deref().unwrap_or(datasets);
+                raw == "all" || raw.split(',').any(|dataset| dataset == target)
+            }
             _ => false,
         };
         for (dataset, key, label) in [
             ("homework", "homework.legacy_http", "作业"),
             ("courseware", "courseware.legacy_http", "课件"),
         ] {
-            if config.get(key).as_deref() == Some("on") && dataset_requested(dataset) {
+            if config.get(key).as_deref() != Some("off") && dataset_requested(dataset) {
                 eprintln!(
                     "提示  {label}兼容模式已启用。旧教学平台可能通过 HTTP 传输票据、会话和数据。"
                 );
@@ -433,7 +439,7 @@ fn run(args: &Args) -> Result<u8> {
                     user.as_deref(),
                     json!({"path":p,"bytes":text.len()}),
                 )?;
-            } else if args.json || matches!(args.format, Format::Json) {
+            } else if args.is_json() {
                 emit(args, "export", user.as_deref(), json!(text))?;
             } else {
                 print!("{text}");
@@ -452,13 +458,13 @@ fn run(args: &Args) -> Result<u8> {
                 return Err(Error::Usage("rooms.live is off".into()));
             }
             let key = format!("rooms_live:{building}");
-            let mut data = if args.offline {
+            let (mut data, fetched, source) = if args.offline {
                 let fetched = db
                     .fetched_at(0, &key)?
                     .filter(|t| now() - t <= 120)
                     .ok_or(Error::NoData)?;
-                let _ = fetched;
-                db.rows(0, &key)?.into_iter().next().ok_or(Error::NoData)?
+                let row = db.rows(0, &key)?.into_iter().next().ok_or(Error::NoData)?;
+                (row, Some(fetched), "cache")
             } else {
                 let transport =
                     campus_net::SchoolTransport::new(campus_sync::endpoints(&config)?, None)?;
@@ -468,8 +474,9 @@ fn run(args: &Args) -> Result<u8> {
                     }
                     .live(building),
                 )?;
-                db.save(0, &key, std::slice::from_ref(&data), now())?;
-                data
+                let current = now();
+                db.save(0, &key, std::slice::from_ref(&data), current)?;
+                (data, Some(current), "network")
             };
             if let Some(rows) = data["data"].as_array_mut() {
                 rows.retain(|v| {
@@ -477,7 +484,99 @@ fn run(args: &Args) -> Result<u8> {
                         && min_cap.is_none_or(|n| v[3].as_u64().unwrap_or(0) >= n as u64)
                 });
             }
-            emit(args, "rooms live", user.as_deref(), data)?;
+            let current = now();
+            let stale = fetched.is_none_or(|t| current - t > 120);
+            output::render(
+                args,
+                &output::envelope(
+                    "rooms live",
+                    user.as_deref(),
+                    current,
+                    (fetched, stale, source),
+                    data,
+                    &[],
+                ),
+            )?;
+            Ok(0)
+        }
+        Command::Rooms {
+            action:
+                Rooms::Piano {
+                    date,
+                    at,
+                    free,
+                    all,
+                },
+        } => {
+            let school_now = jiff::Timestamp::now().to_zoned(campus_core::calendar::school_zone());
+            let target_date = match date.as_deref() {
+                Some(raw) => raw
+                    .parse::<jiff::civil::Date>()
+                    .map_err(|_| Error::Usage("--date must be YYYY-MM-DD".into()))?,
+                None => school_now.date(),
+            };
+            let target_hour = match at.as_deref() {
+                Some("now") => {
+                    let h = school_now.hour();
+                    if !(8..=21).contains(&h) {
+                        return Err(Error::Usage(
+                            "now is outside 08:00–21:59; use --at 8..21".into(),
+                        ));
+                    }
+                    Some(usize::from(h as u8 - 8))
+                }
+                Some(raw) => {
+                    let h = raw
+                        .parse::<u8>()
+                        .map_err(|_| Error::Usage("--at must be 8..21 or now".into()))?;
+                    if !(8..=21).contains(&h) {
+                        return Err(Error::Usage("--at hour must be 8..21".into()));
+                    }
+                    Some(usize::from(h - 8))
+                }
+                None => None,
+            };
+            let date_str = target_date.to_string();
+            let mut options = BTreeMap::new();
+            options.insert("date".into(), date_str);
+            let key = campus_sync::cache_key("rooms_piano", &options);
+            let mut warnings = Vec::new();
+            let (fetched, source) = ensure_dataset_fresh(
+                args,
+                &mut db,
+                &paths,
+                &config,
+                None,
+                0,
+                "rooms_piano",
+                &key,
+                &options,
+                &mut warnings,
+            )?;
+            let rows = db.rows(0, &key)?;
+            let mut rooms = from_rows::<campus_core::PianoRoom>(rows)?;
+            rooms.retain(|r| {
+                (*all || r.room_type == 1)
+                    && (!*free || r.hours.contains(&1))
+                    && target_hour.is_none_or(|idx| r.hours.get(idx) == Some(&1))
+            });
+            let current = now();
+            output::render(
+                args,
+                &output::envelope(
+                    "rooms piano",
+                    user.as_deref(),
+                    current,
+                    (
+                        fetched,
+                        data_freshness(&config, "rooms_piano", fetched, current)?
+                            != Freshness::Fresh,
+                        source,
+                    ),
+                    json!(rooms),
+                    &warnings,
+                ),
+            )?;
             Ok(0)
         }
         Command::Rooms {
@@ -558,7 +657,7 @@ fn validate_datasets(ds: &[String]) -> Result<()> {
             .any(|s| !campus_net::fetch::DATASETS.contains(&s.as_str()))
     {
         return Err(Error::Usage(
-            "datasets: courses,grades,exams,card,mail,calendar,rooms,homework,courseware,phyvlab"
+            "datasets: courses,grades,grade_types,exams,card,mail,calendar,rooms,rooms_piano,homework,courseware,phyvlab"
                 .into(),
         ));
     }
@@ -611,7 +710,7 @@ pub(crate) fn ensure_dataset_fresh(
     } else if !args.offline
         && age == Freshness::Stale
         && policy == "background"
-        && dataset != "rooms"
+        && !matches!(dataset, "rooms" | "rooms_piano")
     {
         match background(user, dataset) {
             Ok(()) => warnings.push("缓存已过新鲜期，正在后台刷新".into()),
@@ -653,6 +752,7 @@ fn read_command(
         db.account(user.ok_or(Error::SessionExpired)?)?
     };
     let mut options = BTreeMap::new();
+    let mut warnings = Vec::new();
     if let Command::Rooms { action } = &args.command {
         match action {
             Rooms::Grid { building, week, .. } => {
@@ -664,6 +764,12 @@ fn read_command(
             Rooms::Free { building, week, .. } => {
                 if let Some(b) = building {
                     options.insert("building".into(), b.clone());
+                } else {
+                    options.insert("building".into(), "1".into());
+                    warnings.push(
+                        "未指定 --building，默认查询思源楼（1）；可用 campus rooms buildings 查看楼宇编号"
+                            .into(),
+                    );
                 }
                 if let Some(w) = week {
                     options.insert("week".into(), w.to_string());
@@ -683,19 +789,42 @@ fn read_command(
         options.insert("week".into(), week.to_string());
     }
     let key = campus_sync::cache_key(dataset, &options);
-    let mut warnings = Vec::new();
-    let (fetched, source) = ensure_dataset_fresh(
-        args,
-        db,
-        paths,
-        config,
-        user,
-        account,
-        dataset,
-        &key,
-        &options,
-        &mut warnings,
-    )?;
+    let single_item_refresh = !args.offline
+        && args.refresh
+        && cfg!(feature = "media")
+        && match &args.command {
+            Command::Homework {
+                action,
+                id: Some(id),
+                ..
+            } if action == "show" => db.rows(account, &key)?.iter().any(|r| {
+                r.get("id").and_then(campus_core::parse::scalar).as_deref() == Some(id.as_str())
+            }),
+            Command::Mail {
+                action,
+                id: Some(id),
+                ..
+            } if action == "show" => db.rows(account, &key)?.iter().any(|r| {
+                r.get("id").and_then(campus_core::parse::scalar).as_deref() == Some(id.as_str())
+            }),
+            _ => false,
+        };
+    let (fetched, mut source) = if single_item_refresh {
+        (db.fetched_at(account, &key)?, "cache")
+    } else {
+        ensure_dataset_fresh(
+            args,
+            db,
+            paths,
+            config,
+            user,
+            account,
+            dataset,
+            &key,
+            &options,
+            &mut warnings,
+        )?
+    };
     let mut rows = if dataset == "grades" {
         Vec::new()
     } else {
@@ -842,8 +971,12 @@ fn read_command(
             }
             let scope = format!("grades:{account}");
             match action {
-                Some(Grades::Gpa { term, selected }) => {
-                    if let Some(t) = term {
+                Some(Grades::Gpa {
+                    term: gpa_term,
+                    selected,
+                }) => {
+                    let effective_term = gpa_term.as_ref().or(term.as_ref());
+                    if let Some(t) = effective_term {
                         grades.retain(|g| g.term == *t);
                     }
                     if *selected {
@@ -859,7 +992,7 @@ fn read_command(
                                 let n = occurrence.entry(k.clone()).or_insert(0);
                                 *n += 1;
                                 selected.contains(&format!("{k}#{n}"))
-                                    && term.as_ref().is_none_or(|term| g.term == *term)
+                                    && effective_term.is_none_or(|t| g.term == *t)
                                     && kind
                                         .as_ref()
                                         .is_none_or(|kind| matches_course_type(g, &types, kind))
@@ -911,7 +1044,7 @@ fn read_command(
                     json!({"selected":selected.len()})
                 }
                 None => {
-                    if args.json || matches!(args.format, Format::Json) {
+                    if args.is_json() {
                         output::json_data(
                             "grades",
                             user,
@@ -991,9 +1124,10 @@ fn read_command(
                         if p.len() != 2 {
                             return Err(Error::Usage("--at 'mon 1' ... 'sun 7'".into()));
                         }
+                        let wd_lower = p[0].to_ascii_lowercase();
                         let d = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
                             .iter()
-                            .position(|s| *s == p[0])
+                            .position(|s| *s == wd_lower)
                             .ok_or_else(|| Error::Usage("invalid weekday".into()))?
                             + 1;
                         let n = p[1]
@@ -1047,6 +1181,7 @@ fn read_command(
                     .as_deref()
                     .ok_or_else(|| Error::Usage("homework show ID".into()))?;
                 if !args.offline && args.refresh && cfg!(feature = "media") {
+                    source = "network";
                     transfer::refresh_homework_detail(
                         db,
                         paths,
@@ -1071,6 +1206,7 @@ fn read_command(
                     .as_deref()
                     .ok_or_else(|| Error::Usage("mail show ID".into()))?;
                 if !args.offline && args.refresh && cfg!(feature = "media") {
+                    source = "network";
                     transfer::refresh_mail_detail(
                         db,
                         paths,
@@ -1079,11 +1215,38 @@ fn read_command(
                         id,
                     )?
                 } else {
-                    rows.into_iter()
+                    let found = rows
+                        .into_iter()
                         .find(|r| {
                             r.get("id").and_then(campus_core::parse::scalar).as_deref() == Some(id)
                         })
-                        .ok_or(Error::NoData)?
+                        .ok_or(Error::NoData)?;
+                    let missing_body = found["body_text"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty());
+                    if missing_body && !args.offline && cfg!(feature = "media") {
+                        match transfer::refresh_mail_detail(
+                            db,
+                            paths,
+                            config,
+                            user.ok_or(Error::SessionExpired)?,
+                            id,
+                        ) {
+                            Ok(fresh) => {
+                                source = "network";
+                                fresh
+                            }
+                            Err(err) => {
+                                warnings.push(format!(
+                                    "拉取邮件正文失败，显示缓存摘要：{}",
+                                    output::friendly_error(&err)
+                                ));
+                                found
+                            }
+                        }
+                    } else {
+                        found
+                    }
                 }
             }
             _ => return Err(Error::Usage("mail list|show|download".into())),
@@ -1183,65 +1346,69 @@ fn auth(
                     "--remember conflicts with --no-remember".into(),
                 ));
             }
-            let _lock = campus_db::paths::SyncLock::acquire(paths)?;
             let user = explicit
                 .as_deref()
                 .or(user)
                 .ok_or_else(|| Error::Usage("auth login --user STUDENT_ID".into()))?;
-            let id = db.account(user).ok();
-            let (transport, _) = campus_sync::load_transport(db, paths, config, id)?;
-            let login = campus_net::auth::SsoLogin {
-                transport: &transport,
-            };
             let rt = runtime()?;
-            let mut saved_this_login = false;
-            let profile = match rt.block_on(login.challenge(user, *captcha))? {
-                campus_net::auth::LoginState::Active(p) => p,
-                campus_net::auth::LoginState::Challenge(c) => {
-                    let password = read_password_input(*password_stdin, "MIS 密码: ")?;
-                    let answer = if !c.image.is_empty() {
-                        campus_db::paths::private_dir(&paths.cache)?;
-                        let p = paths.cache.join("captcha.png");
-                        let mut f = campus_db::paths::private_file(&p)?;
-                        use std::io::Write;
-                        f.set_len(0).map_err(campus_db::storage)?;
-                        f.write_all(&c.image).map_err(campus_db::storage)?;
-                        eprintln!("验证码图片：{}", p.display());
-                        if !io::stdin().is_terminal() || *password_stdin {
-                            return Err(Error::Rejected("captcha requires interactive login"));
+            let (account, linked, saved_this_login) = {
+                let _lock = campus_db::paths::SyncLock::acquire(paths)?;
+                let id = db.account(user).ok();
+                let (transport, _) = campus_sync::load_transport(db, paths, config, id)?;
+                let login = campus_net::auth::SsoLogin {
+                    transport: &transport,
+                };
+                let mut saved_this_login = false;
+                let profile = match rt.block_on(login.challenge(user, *captcha))? {
+                    campus_net::auth::LoginState::Active(p) => p,
+                    campus_net::auth::LoginState::Challenge(c) => {
+                        let password = read_password_input(*password_stdin, "MIS 密码: ")?;
+                        let answer = if !c.image.is_empty() {
+                            campus_db::paths::private_dir(&paths.cache)?;
+                            let p = paths.cache.join("captcha.png");
+                            let mut f = campus_db::paths::private_file(&p)?;
+                            use std::io::Write;
+                            f.set_len(0).map_err(campus_db::storage)?;
+                            f.write_all(&c.image).map_err(campus_db::storage)?;
+                            eprintln!("验证码图片：{}", p.display());
+                            if !io::stdin().is_terminal() || *password_stdin {
+                                return Err(Error::Rejected("captcha requires interactive login"));
+                            }
+                            let mut s = String::new();
+                            eprint!("验证码: ");
+                            io::stderr().flush().map_err(campus_db::storage)?;
+                            io::stdin().read_line(&mut s).map_err(campus_db::storage)?;
+                            s.trim().to_string()
+                        } else {
+                            String::new()
+                        };
+                        let p = rt.block_on(login.authenticate(user, &password, c, &answer))?;
+                        let id = db.save_account(&p, now())?;
+                        if !*no_remember {
+                            campus_sync::vault(paths, config)?.save_password(
+                                db,
+                                user,
+                                Some(&password),
+                            )?;
+                            saved_this_login = true;
                         }
-                        let mut s = String::new();
-                        eprint!("验证码: ");
-                        io::stdin().read_line(&mut s).map_err(campus_db::storage)?;
-                        s.trim().to_string()
-                    } else {
-                        String::new()
-                    };
-                    let p = rt.block_on(login.authenticate(user, &password, c, &answer))?;
-                    let id = db.save_account(&p, now())?;
-                    if *remember && !*no_remember {
-                        campus_sync::vault(paths, config)?.save_password(
-                            db,
-                            user,
-                            Some(&password),
-                        )?;
-                        saved_this_login = true;
+                        let _ = id;
+                        p
                     }
-                    let _ = id;
-                    p
-                }
+                };
+                let account = db.save_account(&profile, now())?;
+                let v = campus_sync::vault(paths, config)?;
+                campus_sync::save_transport(db, &transport, &v, account, now())?;
+                db.set_pref("", "default_account", Some(user))?;
+                let linked = rt.block_on(login.link_academic()).is_ok();
+                campus_sync::save_transport(db, &transport, &v, account, now())?;
+                (account, linked, saved_this_login)
             };
-            let account = db.save_account(&profile, now())?;
-            let v = campus_sync::vault(paths, config)?;
-            campus_sync::save_transport(db, &transport, &v, account, now())?;
-            db.set_pref("", "default_account", Some(user))?;
-            let linked = rt.block_on(login.link_academic()).is_ok();
-            campus_sync::save_transport(db, &transport, &v, account, now())?;
             let desktop_shortcut =
                 maybe_create_windows_shortcut(args, paths, *shortcut, *no_shortcut)?;
             let mut initial_sync = None;
             if !args.offline
-                && !args.json
+                && !args.is_json()
                 && io::stdin().is_terminal()
                 && !matches!(args.command, Command::Tui)
                 && needs_initial_sync(db, account)?
@@ -1249,7 +1416,7 @@ fn auth(
                 if !args.quiet {
                     eprintln!("检测到首次登录，正在自动同步所有页面数据…");
                 }
-                if let Ok(reports) = rt.block_on(campus_sync::sync(
+                match rt.block_on(campus_sync::sync(
                     db,
                     paths,
                     config,
@@ -1261,7 +1428,11 @@ fn auth(
                     &BTreeMap::new(),
                     now(),
                 )) {
-                    initial_sync = Some(reports);
+                    Ok(reports) => initial_sync = Some(reports),
+                    Err(err) if !args.quiet => {
+                        eprintln!("提示  首次自动同步未完成：{}", output::friendly_error(&err));
+                    }
+                    Err(_) => {}
                 }
             }
             emit(
@@ -1288,6 +1459,7 @@ pub(crate) const ALL_TUI_DATASETS: &[&str] = &[
     "grade_types",
     "exams",
     "mail",
+    "card",
     "calendar",
     "courseware",
 ];
@@ -1432,6 +1604,14 @@ fn maybe_create_windows_shortcut(
         if no_shortcut {
             return Ok(None);
         }
+        if !explicit_shortcut
+            && (args.is_json()
+                || args.quiet
+                || !io::stdin().is_terminal()
+                || !io::stdout().is_terminal())
+        {
+            return Ok(None);
+        }
         let Some(desktop) = resolve_windows_desktop(&paths.cache) else {
             if explicit_shortcut {
                 return Err(Error::Usage(
@@ -1444,10 +1624,6 @@ fn maybe_create_windows_shortcut(
         let link_path = std::path::PathBuf::from(&desktop).join(link_name);
 
         if !explicit_shortcut {
-            if args.json || args.quiet || !io::stdin().is_terminal() || !io::stdout().is_terminal()
-            {
-                return Ok(None);
-            }
             if link_path.exists() {
                 return Ok(None);
             }
@@ -1523,7 +1699,7 @@ fn maybe_create_windows_shortcut(
             ));
         }
         let created = link_path.display().to_string();
-        if !args.json && !args.quiet {
+        if !args.is_json() && !args.quiet {
             eprintln!("已创建桌面快捷方式：{created}");
         }
         Ok(Some(created))
@@ -1614,44 +1790,49 @@ fn send_desktop_notification(title: &str, body: &str) {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (title, body);
 }
+pub(crate) const BUILDINGS: &[(&str, &str)] = &[
+    ("13", "第十七号教学楼"),
+    ("100", "学生活动服务中心"),
+    ("1", "思源楼"),
+    ("2", "思源西楼"),
+    ("3", "思源东楼"),
+    ("4", "第九教学楼"),
+    ("5", "第八教学楼"),
+    ("6", "第五教学楼"),
+    ("7", "第二教学楼"),
+    ("11", "逸夫教学楼"),
+    ("12", "机械楼"),
+    ("91", "天佑会堂"),
+    ("92", "工程素质"),
+    ("93", "综合实验楼"),
+    ("94", "机械实验馆"),
+    ("9", "东区二教"),
+    ("8", "东区一教"),
+    ("10", "东教三楼"),
+    ("90", "科技大厦"),
+    ("14", "电气工程楼"),
+    ("101", "综合体育馆"),
+    ("102", "新综合体育馆"),
+    ("16", "东校区计算机机房"),
+    ("15", "交通运输科学馆"),
+    ("17", "工程训练中心"),
+    ("18", "第七教学楼"),
+    ("19", "工程结构实验楼"),
+    ("20", "土木工程楼"),
+    ("103", "科技楼"),
+    ("104", "思源楼A座"),
+    ("105", "思源楼B座"),
+    ("106", "致远楼"),
+    ("107", "知行楼"),
+    ("108", "逸夫楼"),
+    ("109", "信息楼"),
+];
+
 fn buildings() -> Vec<Value> {
-    vec![
-        json!({"id":"13","name":"第十七号教学楼"}),
-        json!({"id":"100","name":"学生活动服务中心"}),
-        json!({"id":"1","name":"思源楼"}),
-        json!({"id":"2","name":"思源西楼"}),
-        json!({"id":"3","name":"思源东楼"}),
-        json!({"id":"4","name":"第九教学楼"}),
-        json!({"id":"5","name":"第八教学楼"}),
-        json!({"id":"6","name":"第五教学楼"}),
-        json!({"id":"7","name":"第二教学楼"}),
-        json!({"id":"11","name":"逸夫教学楼"}),
-        json!({"id":"12","name":"机械楼"}),
-        json!({"id":"91","name":"天佑会堂"}),
-        json!({"id":"92","name":"工程素质"}),
-        json!({"id":"93","name":"综合实验楼"}),
-        json!({"id":"94","name":"机械实验馆"}),
-        json!({"id":"9","name":"东区二教"}),
-        json!({"id":"8","name":"东区一教"}),
-        json!({"id":"10","name":"东教三楼"}),
-        json!({"id":"90","name":"科技大厦"}),
-        json!({"id":"14","name":"电气工程楼"}),
-        json!({"id":"101","name":"综合体育馆"}),
-        json!({"id":"102","name":"新综合体育馆"}),
-        json!({"id":"16","name":"东校区计算机机房"}),
-        json!({"id":"15","name":"交通运输科学馆"}),
-        json!({"id":"17","name":"工程训练中心"}),
-        json!({"id":"18","name":"第七教学楼"}),
-        json!({"id":"19","name":"工程结构实验楼"}),
-        json!({"id":"20","name":"土木工程楼"}),
-        json!({"id":"103","name":"科技楼"}),
-        json!({"id":"104","name":"思源楼A座"}),
-        json!({"id":"105","name":"思源楼B座"}),
-        json!({"id":"106","name":"致远楼"}),
-        json!({"id":"107","name":"知行楼"}),
-        json!({"id":"108","name":"逸夫楼"}),
-        json!({"id":"109","name":"信息楼"}),
-    ]
+    BUILDINGS
+        .iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect()
 }
 
 fn schedule_row(c: &Course, monday: jiff::civil::Date, tz: &jiff::tz::TimeZone) -> Result<Value> {

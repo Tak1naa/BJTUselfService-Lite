@@ -4,7 +4,7 @@
 
 <h1 align="center">BJTUselfService-Lite · 交大自由行轻量版</h1>
 
-<p align="center"><strong>Version 1.0.2 (`campus`)</strong></p>
+<p align="center"><strong>Version 1.1.0 (`campus`)</strong></p>
 
 <p align="center">
   <em>面向北京交通大学学生的纯 Rust 跨平台校园服务终端与全屏工作台 —— 零运行时依赖、单文件绿色便携（Linux 静态二进制 &lt; 10 MiB）、毫秒级本地秒开。如对你有帮助，欢迎点亮 Star；二次分发与修改请遵守下方署名与协议要求。</em>
@@ -60,11 +60,11 @@
 | **校内邮箱代收 (Coremail)** | TUI 第 6 页直接查看收件箱未读状态、发件人与正文；`campus mail` / `d` 键一键下载邮件附件 |
 | **课表与系统日历导出** | 查看当日课表与校区错峰时间、周历网格切换（`v`），支持 `campus export ics` 导入手机日历 |
 | **成绩查询与 GPA 试算** | 自动计算学分加权均分与 4.0 制 GPA，支持按学期和课程性质筛选、自选试算与 CSV 导出 |
-| **五色教室占用与实时人数** | 按教学楼（`b`/`B`）与周次（`+`/`-`）查看五色周占用网格，支持空闲教室与实时人数估计查询 |
+| **五色教室占用、实时人数与学活琴房** | 按教学楼（`b`/`B`）与周次（`+`/`-`）查看五色周占用网格，按 `p` 切换学生活动中心空闲琴房（免登录、`a` 切全部场地），支持空闲教室与实时人数查询 |
 | **课件下载与录播合成** | 一键下载已开放的课程资料与录播视频（4 MiB 分片断点续传，不内置第三方重型播放器） |
 | **物理在线 (`PhyVlab`)** | 独立账号隔离存储，支持在「物理在线」页按 `l` 直连登录与点选验证码、草稿上传增删与最终提交 |
-| **统一默认下载路径** | 作业附件、邮箱附件与课件未指定 `-o` 时均默认保存至系统原生「下载」文件夹并自动避让重名 |
-| **定时自动同步与自更新** | 支持注册 `systemd --user` / `launchd` 后台同步与变更通知；支持每 24 小时检查更新与 `SHA256` 校验替换 |
+| **统一默认下载路径** | 作业、物理在线、邮箱附件与课件未指定 `-o` 时均默认保存至系统原生「下载」文件夹并自动避让重名 |
+| **定时自动同步与代理直连** | 支持注册 `systemd --user` / `launchd` 后台同步与自更新；校内服务默认直连绕过系统代理（`network.proxy=direct`，可切 `system`） |
 
 ---
 
@@ -82,13 +82,13 @@
 
 所有发布产物均由 GitHub Actions 自动构建并附带 **`SHA256SUMS.txt`** 校验文件及 **SLSA Build Provenance** 构建溯源证明：
 
-| 平台 | 发布文件示例（`1.0.2`） | 压缩 / 安装说明 | 二进制特性 |
+| 平台 | 发布文件示例（`1.1.0`） | 压缩 / 安装说明 | 二进制特性 |
 | --- | --- | --- | --- |
-| **Windows 10 / 11 (x64)** | `campus-bjtu-1.0.2-windows-x64.zip` | 绿色压缩包约 `3.5 MiB`，内含 `campus.exe`、专属图标与一键解除拦截脚本 `campus.ps1` | 原生 Win32，零 VC++/JVM 运行时 |
-| **macOS (Universal / arm64 / x64)** | `campus-bjtu-1.0.2-macos-universal.tar.gz` | Universal 双架构归档约 `6.6 MiB`；默认启用 ad-hoc `codesign` | 原生 Mach-O，零外部运行时 |
-| **Linux (`.deb`)** | `campus-bjtu_1.0.2_amd64.deb` | 适用于 Ubuntu / Debian / Mint，自动安装命令补全与 `man` 手册 | `x86_64-unknown-linux-musl` 纯静态二进制（`< 10 MiB`） |
-| **Linux (`.rpm`)** | `campus-bjtu-1.0.2-1.x86_64.rpm` | 适用于 Fedora / RHEL / AlmaLinux，自动安装补全与手册 | `x86_64-unknown-linux-musl` 纯静态二进制（`< 10 MiB`） |
-| **通用 Linux / WSL** | `campus-bjtu-1.0.2-linux-x86_64.tar.gz` | 便携压缩包约 `4.0 MiB`，解压单文件即可运行 | `static-pie linked`，不依赖 `glibc` / `openssl` / `libdbus` |
+| **Windows 10 / 11 (x64)** | `campus-bjtu-1.1.0-windows-x64.zip` | 绿色压缩包约 `3.5 MiB`，内含 `campus.exe`、专属图标与一键解除拦截脚本 `campus.ps1` | 原生 Win32，零 VC++/JVM 运行时 |
+| **macOS (Universal / arm64 / x64)** | `campus-bjtu-1.1.0-macos-universal.tar.gz` | Universal 双架构归档约 `6.6 MiB`；默认启用 ad-hoc `codesign` | 原生 Mach-O，零外部运行时 |
+| **Linux (`.deb`)** | `campus-bjtu_1.1.0_amd64.deb` | 适用于 Ubuntu / Debian / Mint，自动安装命令补全与 `man` 手册 | `x86_64-unknown-linux-musl` 纯静态二进制（`< 10 MiB`） |
+| **Linux (`.rpm`)** | `campus-bjtu-1.1.0-1.x86_64.rpm` | 适用于 Fedora / RHEL / AlmaLinux，自动安装补全与手册 | `x86_64-unknown-linux-musl` 纯静态二进制（`< 10 MiB`） |
+| **通用 Linux / WSL** | `campus-bjtu-1.1.0-linux-x86_64.tar.gz` | 便携压缩包约 `4.0 MiB`，解压单文件即可运行 | `static-pie linked`，不依赖 `glibc` / `openssl` / `libdbus` |
 
 ---
 
@@ -98,15 +98,15 @@
 
 ### 1. Windows 10 / 11
 
-1. 下载 **`campus-bjtu-1.0.2-windows-x64.zip`** 并解压到固定文件夹（例如 `D:\Tools\campus`）。
+1. 下载 **`campus-bjtu-1.1.0-windows-x64.zip`** 并解压到固定文件夹（例如 `D:\Tools\campus`）。
 2. **直接双击 `campus.exe`**（若弹出「Windows 已保护你的电脑」，点击 **「更多信息」 -> 「仍要运行」**；也可右键使用 PowerShell 运行随附的 `campus.ps1` 自动执行 `Unblock-File` 解除系统下载拦截并启动）。
 3. 首次打开会自动弹出登录向导：输入学号和 MIS 密码（密码输入时不显示字符属正常保护） -> 选择 **`Y`** 自动在桌面创建「交大自由行 CLI」快捷方式 -> **自动同步所有页面数据**并进入全屏工作台。以后双击桌面快捷方式即可秒开。
 
 ### 2. macOS（Apple Silicon M 系列 / Intel）
 
-1. 下载 **`campus-bjtu-1.0.2-macos-universal.tar.gz`** 并解压，在终端运行：
+1. 下载 **`campus-bjtu-1.1.0-macos-universal.tar.gz`** 并解压，在终端运行：
    ```sh
-   tar -xzf campus-bjtu-1.0.2-macos-universal.tar.gz
+   tar -xzf campus-bjtu-1.1.0-macos-universal.tar.gz
    xattr -d com.apple.quarantine ./campus
    sudo install -m 755 ./campus /usr/local/bin/campus
    campus
@@ -115,11 +115,11 @@
 
 ### 3. Linux（Ubuntu / Debian / Fedora / 通用发行版）
 
-- **Ubuntu / Debian / Linux Mint**：`sudo apt install ./campus-bjtu_1.0.2_amd64.deb`
-- **Fedora / RHEL / AlmaLinux**：`sudo dnf install ./campus-bjtu-1.0.2-1.*.x86_64.rpm`
+- **Ubuntu / Debian / Linux Mint**：`sudo apt install ./campus-bjtu_1.1.0_amd64.deb`
+- **Fedora / RHEL / AlmaLinux**：`sudo dnf install ./campus-bjtu-1.1.0-1.*.x86_64.rpm`
 - **任意 Linux / WSL**：
   ```sh
-  tar -xzf campus-bjtu-1.0.2-linux-x86_64.tar.gz
+  tar -xzf campus-bjtu-1.1.0-linux-x86_64.tar.gz
   install -Dm755 ./campus ~/.local/bin/campus
   campus
   ```
@@ -161,14 +161,14 @@
 | 按键 | 作用 |
 | --- | --- |
 | `1`-`0` / `Tab` / `<-` `->` | 切换 10 个功能标签页（课表、作业、成绩、考试、教室、邮箱、学年历、课件、同步、物理在线） |
-| `↑` `↓` / `j` `k` / `Enter` | 上下选择条目，按 `Enter` 查看完整详情弹窗（`Esc` 关闭） |
+| `↑` `↓` / `j` `k` / `Enter` | 上下选择条目，按 `Enter` 查看完整详情弹窗（弹窗内支持 `j`/`k`/`Home`/`End` 滚动与 `d` 直接下载，`Esc` 关闭） |
 | `l` | 交互式登录 / 切换账号（在「物理在线」页按 `l` 直接登录物理在线独立账号，其它页登录 MIS 并自动全量同步） |
 | `r` | 后台刷新当前标签页（在「同步」页按 `r` 同步全部页面） |
-| `d` | 下载当前选中项附件或课件（作业、邮箱、课件默认保存至系统「下载」文件夹，物理在线保存当前选中实验附件） |
+| `d` | 下载当前选中项附件或课件（作业、物理在线、邮箱与课件统一默认保存至系统「下载」文件夹） |
 | `u` | 在「作业」页交互式上传提交作业（支持直接拖入多个文件与填写说明，按平台规则覆盖提交） |
 | `U` | 检查并从 GitHub Releases 拉取后续版本更新 |
-| `v` / `b` `B` / `+` `-` / `[` `]` | 课表切换周网格（`v`）、教室换楼（`b`/`B`）、切换周次（`+`/`-`）、窄屏横向滚动（`[`/`]`） |
-| `/` | 当前页面关键词实时过滤（`Enter` 锁定，`Esc` 清空） |
+| `v` / `p` `a` / `b` `B` / `+` `-` / `[` `]` | 课表切换周网格（`v`）、教室切换学活琴房（`p`）/全部场地（`a`）、换楼（`b`/`B`）、切周次或日期（`+`/`=`/`-`）、窄屏横向滚动（`[`/`]`） |
+| `/` / `Esc` | `/` 当前页面实时过滤；`Esc` 依次清空筛选或退出子视图，不误退主界面 |
 | `q` / `Ctrl+C` | 退出工作台 |
 
 ---

@@ -2,22 +2,40 @@
 use crate::*;
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
-use std::collections::BTreeMap;
-fn sel(s: &str) -> Selector {
-    Selector::parse(s).expect("constant CSS selector")
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+fn sel(s: &'static str) -> Selector {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Selector>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(s)
+        .or_insert_with(|| Selector::parse(s).expect("constant CSS selector"))
+        .clone()
 }
 fn text(e: ElementRef<'_>) -> String {
-    e.text()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    for piece in e.text() {
+        for word in piece.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
 }
 fn compact(e: ElementRef<'_>) -> String {
-    text(e).chars().filter(|c| !c.is_whitespace()).collect()
+    let mut out = String::new();
+    for piece in e.text() {
+        for c in piece.chars() {
+            if !c.is_whitespace() {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
-fn required<'a>(html: &'a Html, s: &str) -> Result<ElementRef<'a>> {
+fn required<'a>(html: &'a Html, s: &'static str) -> Result<ElementRef<'a>> {
     html.select(&sel(s))
         .next()
         .ok_or(Error::Malformed("required element missing"))
@@ -53,19 +71,46 @@ pub fn parse_homework_due(raw: &str) -> Option<i64> {
     if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
         return Some(ts.as_second());
     }
-    let normalized = trimmed.replace('/', "-").replace(' ', "T");
     let zone = crate::calendar::school_zone();
-    if let Ok(dt) = normalized.parse::<jiff::civil::DateTime>() {
-        return dt.to_zoned(zone).ok().map(|z| z.timestamp().as_second());
+    let mut parts = trimmed.split_whitespace();
+    let date_part = parts.next()?;
+    let time_part = parts.next();
+    let (date_str, time_str) = if let Some(t) = time_part {
+        (date_part, Some(t))
+    } else if let Some((d, t)) = date_part.split_once('T') {
+        (d, Some(t))
+    } else {
+        (date_part, None)
+    };
+    let mut d_bits = date_str.split(['-', '/']);
+    let year: i16 = d_bits.next()?.parse().ok()?;
+    let month: i8 = d_bits.next()?.parse().ok()?;
+    let day: i8 = d_bits.next()?.parse().ok()?;
+    if d_bits.next().is_some() {
+        return None;
     }
-    if let Ok(date) = normalized.parse::<jiff::civil::Date>() {
-        return date
-            .at(23, 59, 59, 0)
-            .to_zoned(zone)
-            .ok()
-            .map(|z| z.timestamp().as_second());
-    }
-    None
+    let date = jiff::civil::Date::new(year, month, day).ok()?;
+    let (hour, minute, second) = if let Some(t) = time_str {
+        let mut t_bits = t.split(':');
+        let h: i8 = t_bits.next()?.parse().ok()?;
+        let m: i8 = t_bits.next()?.parse().ok()?;
+        let s: i8 = t_bits
+            .next()
+            .map(|raw_s| raw_s.split('.').next().unwrap_or(raw_s).parse())
+            .transpose()
+            .ok()?
+            .unwrap_or(0);
+        if t_bits.next().is_some() {
+            return None;
+        }
+        (h, m, s)
+    } else {
+        (23, 59, 59)
+    };
+    date.at(hour, minute, second, 0)
+        .to_zoned(zone)
+        .ok()
+        .map(|z| z.timestamp().as_second())
 }
 
 pub fn homework_due_timestamp(row: &Value) -> Option<i64> {
@@ -325,30 +370,49 @@ pub fn pre_encode_form_value(s: &str) -> String {
     out
 }
 
+fn walk_html_text(elem: ElementRef<'_>, out: &mut String) {
+    let tag = elem.value().name();
+    if matches!(tag, "script" | "style") {
+        return;
+    }
+    let is_block = matches!(
+        tag,
+        "br" | "p"
+            | "div"
+            | "li"
+            | "tr"
+            | "blockquote"
+            | "pre"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+    );
+    let is_cell = matches!(tag, "td" | "th");
+    if is_block {
+        out.push('\n');
+    }
+    for child in elem.children() {
+        if let Some(child_elem) = ElementRef::wrap(child) {
+            walk_html_text(child_elem, out);
+        } else if let Some(value) = child.value().as_text() {
+            out.extend(value.chars().filter(|&c| c == '\n' || !c.is_control()));
+        }
+    }
+    if is_block && tag != "br" {
+        out.push('\n');
+    } else if is_cell && !out.ends_with([' ', '\n', '\t']) {
+        out.push(' ');
+    }
+}
+
 pub fn homework_text(raw: &str) -> String {
     let source = raw.replace(r"\<", "<").replace(r"\>", ">");
     let html = Html::parse_fragment(&source);
     let mut text = String::new();
-    for node in html.root_element().descendants() {
-        if let Some(element) = node.value().as_element() {
-            if matches!(
-                element.name(),
-                "br" | "p" | "div" | "li" | "tr" | "blockquote" | "pre"
-            ) {
-                text.push('\n');
-            }
-        } else if let Some(value) = node.value().as_text() {
-            if node.ancestors().any(|ancestor| {
-                ancestor
-                    .value()
-                    .as_element()
-                    .is_some_and(|e| matches!(e.name(), "script" | "style"))
-            }) {
-                continue;
-            }
-            text.extend(value.chars().filter(|&c| c == '\n' || !c.is_control()));
-        }
-    }
+    walk_html_text(html.root_element(), &mut text);
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -357,8 +421,8 @@ pub fn homework_text(raw: &str) -> String {
 }
 
 pub fn platform_user_id(html: &str) -> Result<String> {
-    Regex::new(r#"var\s+uId\s*=\s*["'](\d{1,18})["']"#)
-        .unwrap()
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"var\s+uId\s*=\s*["'](\d{1,18})["']"#).unwrap())
         .captures(html)
         .map(|m| m[1].to_string())
         .ok_or(Error::Malformed("platform user ID"))
@@ -582,6 +646,16 @@ pub fn teachers(html: &str) -> Result<BTreeMap<String, String>> {
         })
         .collect())
 }
+pub fn is_closed_selection_schedule(html: &str) -> bool {
+    let doc = Html::parse_document(html);
+    if doc.select(&sel("table")).next().is_some() {
+        return false;
+    }
+    html.contains("选课课表已关闭")
+        || html.contains("暂未开放")
+        || html.contains("不在选课")
+        || (html.contains("教学支撑平台") && html.contains("选课课表"))
+}
 pub fn courses(
     html: &str,
     selection: bool,
@@ -635,20 +709,47 @@ pub fn courses(
                     continue;
                 }
                 let info = child.select(&sel("div[style^=max-width]")).next();
-                let info_text = info.map(text).unwrap_or_default();
-                let weeks_raw = info_text
-                    .find('周')
-                    .map(|p| {
-                        info_text[..p + 3]
-                            .chars()
-                            .filter(|c| !c.is_whitespace())
-                            .collect::<String>()
-                    })
-                    .unwrap_or_else(|| "未知".into());
                 let embedded = info
                     .and_then(|e| e.select(&sel("i")).next())
                     .map(text)
                     .unwrap_or_default();
+                let info_without_teacher = info
+                    .map(|e| {
+                        let mut s = String::new();
+                        for node in e.descendants() {
+                            if let Some(t) = node.value().as_text()
+                                && !node.ancestors().any(|anc| {
+                                    anc.value().as_element().is_some_and(|el| el.name() == "i")
+                                })
+                            {
+                                s.push_str(t);
+                            }
+                        }
+                        s
+                    })
+                    .unwrap_or_default();
+                static WEEKS_EXPR: OnceLock<Regex> = OnceLock::new();
+                let weeks_re = WEEKS_EXPR.get_or_init(|| {
+                    Regex::new(r"第?\s*\d+(?:\s*[-,，]\s*第?\s*\d+)*\s*周(?:\s*[,，]\s*第?\s*\d+(?:\s*[-]\s*\d+)?\s*周)*").unwrap()
+                });
+                let weeks_raw = weeks_re
+                    .find(&info_without_teacher)
+                    .map(|m| {
+                        m.as_str()
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .map(|c| if c == '，' { ',' } else { c })
+                            .collect::<String>()
+                    })
+                    .or_else(|| {
+                        info_without_teacher.find('周').map(|p| {
+                            info_without_teacher[..p + '周'.len_utf8()]
+                                .chars()
+                                .filter(|c| !c.is_whitespace())
+                                .collect::<String>()
+                        })
+                    })
+                    .unwrap_or_else(|| "未知".into());
                 let section = code
                     .split_whitespace()
                     .nth(1)
@@ -898,9 +999,15 @@ pub fn academic_weeks(html: &str) -> Result<Vec<AcademicWeek>> {
         .ok_or(Error::Malformed("calendar encoding"))?;
     let v: Vec<Value> =
         serde_json::from_str(&decoded).map_err(|_| Error::Malformed("calendar JSON"))?;
-    let title = Regex::new(r"第(一|二)学期\s*[（(]\s*(\d{4})-(\d{4})\s*学年\s*[)）]").unwrap();
-    let week = Regex::new(r"第(\d+)(教学)?周").unwrap();
-    let date = Regex::new(r"/Date\((\d+)[^)]*\)/").unwrap();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static WEEK_RE: OnceLock<Regex> = OnceLock::new();
+    static DATE_RE: OnceLock<Regex> = OnceLock::new();
+    let title = TITLE_RE.get_or_init(|| {
+        Regex::new(r"第(一|二)学期\s*[（(]\s*(\d{4})-(\d{4})\s*学年\s*[)）]").unwrap()
+    });
+    let week = WEEK_RE.get_or_init(|| Regex::new(r"第(\d+)(教学)?周").unwrap());
+    let date = DATE_RE.get_or_init(|| Regex::new(r"/Date\((\d+)[^)]*\)/").unwrap());
+    let input_non_empty = !v.is_empty();
     let mut out = Vec::new();
     for item in v {
         let Some(t) = scalar(&item["Id"]).and_then(|id| inputs.get(&format!("hidTitle_{id}")))
@@ -949,6 +1056,9 @@ pub fn academic_weeks(html: &str) -> Result<Vec<AcademicWeek>> {
             });
         }
     }
+    if input_non_empty && out.is_empty() {
+        return Err(Error::Malformed("calendar weeks"));
+    }
     Ok(out)
 }
 pub fn live_rooms(body: &str) -> Result<Value> {
@@ -957,6 +1067,90 @@ pub fn live_rooms(body: &str) -> Result<Value> {
         return Err(Error::Malformed("headcount fields"));
     }
     Ok(v)
+}
+
+/// Parses student activity center room metadata (`data/getdata?page=order`) and
+/// hourly occupancy tables (`order/getroomtables`).
+pub fn piano_rooms(
+    meta_body: &str,
+    tables_body: &str,
+    include_all_rooms: bool,
+) -> Result<Vec<PianoRoom>> {
+    let meta: Value =
+        serde_json::from_str(meta_body).map_err(|_| Error::Malformed("xshdzx metadata JSON"))?;
+    let tables: Value = serde_json::from_str(tables_body)
+        .map_err(|_| Error::Malformed("xshdzx roomtables JSON"))?;
+    if meta.get("_success").and_then(Value::as_bool) == Some(false)
+        || tables.get("_success").and_then(Value::as_bool) == Some(false)
+    {
+        return Err(Error::Malformed("xshdzx response error"));
+    }
+    let rooms_map = meta["room"]["rooms"]
+        .as_object()
+        .ok_or(Error::Malformed("xshdzx room metadata"))?;
+    let room_tables = tables["roomTables"]
+        .as_object()
+        .ok_or(Error::Malformed("xshdzx roomTables"))?;
+    let date_list = tables["dateList"]
+        .as_array()
+        .ok_or(Error::Malformed("xshdzx dateList"))?;
+    let room_list = meta["room"]["roomList"]
+        .as_array()
+        .or_else(|| tables["roomList"].as_array())
+        .ok_or(Error::Malformed("xshdzx roomList"))?;
+
+    const HOUR_KEYS: [&str; 14] = [
+        "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21",
+    ];
+    let to_u64 = |v: &Value| {
+        v.as_u64()
+            .or_else(|| scalar(v).and_then(|s| s.trim().parse().ok()))
+    };
+    let mut out = Vec::new();
+    for date in date_list.iter().filter_map(Value::as_str) {
+        for id_val in room_list {
+            let Some(id) = to_u64(id_val) else {
+                continue;
+            };
+            let id_key = id.to_string();
+            let Some(info) = rooms_map.get(&id_key) else {
+                continue;
+            };
+            let room_type = to_u64(&info["type"]).unwrap_or(0);
+            if !include_all_rooms && room_type != 1 {
+                continue;
+            }
+            let hour_table = room_tables
+                .get(&format!("{date}_{id_key}"))
+                .and_then(|entry| entry.get("hourTable"));
+            let hours = HOUR_KEYS
+                .iter()
+                .map(|hour_key| {
+                    hour_table
+                        .and_then(|table| table.get(*hour_key))
+                        .and_then(to_u64)
+                        .and_then(|state| u8::try_from(state).ok())
+                        .filter(|state| (1..=4).contains(state))
+                        .unwrap_or(0)
+                })
+                .collect();
+            out.push(PianoRoom {
+                id,
+                name: info["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| id_key.clone(), str::to_owned),
+                room_type,
+                has_piano: matches!(id, 414 | 415),
+                date: date.to_owned(),
+                max_hour: to_u64(&info["max_hour"]).unwrap_or(0),
+                min_before: to_u64(&info["min_before"]).unwrap_or(0),
+                max_before: to_u64(&info["max_before"]).unwrap_or(0),
+                hours,
+            });
+        }
+    }
+    Ok(out)
 }
 pub fn json_object(body: &str) -> Result<Value> {
     let v: Value = serde_json::from_str(body).map_err(|_| Error::Malformed("JSON"))?;
@@ -981,6 +1175,12 @@ pub fn session_expired(status: u16, url: &str, html: &str) -> bool {
     }) {
         return true;
     }
+    let trimmed = html.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        return false;
+    }
     if [
         "会话已过期",
         "登录已过期",
@@ -992,6 +1192,9 @@ pub fn session_expired(status: u16, url: &str, html: &str) -> bool {
     .any(|k| html.contains(k))
     {
         return true;
+    }
+    if !html.contains("<form") && !html.contains("<FORM") {
+        return false;
     }
     let doc = Html::parse_document(html);
     doc.select(&sel(
@@ -1064,6 +1267,18 @@ mod tests {
         assert!(!homework_is_overdue(&rows[1], now));
         assert!(!homework_is_overdue(&rows[2], now));
         assert!(!homework_is_overdue(&rows[3], now));
+    }
+
+    #[test]
+    fn closed_selection_schedule_page_is_recognized() {
+        let closed = "<html><head><title>北京交通大学教学支撑平台</title></head><body><div>2026-2027-2 学期 选课课表</div><p>选课课表已关闭：请耐心等待~</p></body></html>";
+        assert!(is_closed_selection_schedule(closed));
+        assert!(!is_closed_selection_schedule(
+            "<table><tr><td>x</td></tr></table>"
+        ));
+        assert!(!is_closed_selection_schedule(
+            "<html>500 Internal Server Error</html>"
+        ));
     }
 
     #[test]

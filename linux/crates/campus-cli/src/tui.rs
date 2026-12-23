@@ -216,21 +216,32 @@ pub fn run(
     };
     let mut app = App {
         page: 0,
+        loaded_page: usize::MAX,
         rows: Vec::new(),
+        row_keys: Vec::new(),
         visible: Vec::new(),
         selection: TableState::default(),
         filter: String::new(),
         editing: false,
         detail: None,
+        detail_max_scroll: 0,
         info: String::new(),
         status: String::new(),
         room_key: None,
         room_cells: Vec::new(),
         room_monday: None,
         first_room_day: 0,
+        piano_mode: false,
+        piano_date: jiff::Timestamp::now()
+            .to_zoned(campus_core::calendar::school_zone())
+            .date(),
+        piano_all: false,
+        piano_hours: Vec::new(),
         schedule: schedule_grid::Schedule::default(),
         download_ids: Vec::new(),
+        homework_overdue: Vec::new(),
         grades: Vec::new(),
+        grade_summary: String::new(),
         worker: None,
         update_notice,
         update_rx,
@@ -261,24 +272,39 @@ pub fn run(
     result.and(restoration).map(|()| 0)
 }
 
+enum WorkerOutcome {
+    Sync(Result<Vec<Value>>),
+    Download(Result<Vec<Value>>),
+    DetailRefresh(Result<Value>),
+}
+
 struct App {
     page: usize,
+    loaded_page: usize,
     rows: Vec<Vec<String>>,
+    row_keys: Vec<String>,
     visible: Vec<usize>,
     selection: TableState,
     filter: String,
     editing: bool,
     detail: Option<(String, u16)>,
+    detail_max_scroll: u16,
     info: String,
     status: String,
     room_key: Option<String>,
     room_cells: Vec<[u8; 49]>,
     room_monday: Option<jiff::civil::Date>,
     first_room_day: usize,
+    piano_mode: bool,
+    piano_date: jiff::civil::Date,
+    piano_all: bool,
+    piano_hours: Vec<[u8; 14]>,
     schedule: schedule_grid::Schedule,
     download_ids: Vec<Option<String>>,
+    homework_overdue: Vec<bool>,
     grades: Vec<campus_core::Grade>,
-    worker: Option<Receiver<Result<Vec<Value>>>>,
+    grade_summary: String,
+    worker: Option<Receiver<WorkerOutcome>>,
     update_notice: Option<String>,
     update_rx: Option<Receiver<Option<String>>>,
     colored: bool,
@@ -291,11 +317,50 @@ impl App {
         &PAGES[self.page]
     }
 
+    fn finish_load(&mut self, prev_key: Option<&str>, prev_detail_scroll: Option<u16>) {
+        self.apply_filter();
+        if let Some(key) = prev_key
+            && let Some(pos) = self
+                .visible
+                .iter()
+                .position(|&row_idx| self.row_keys.get(row_idx).map(String::as_str) == Some(key))
+        {
+            self.selection.select(Some(pos));
+            if let Some(scroll) = prev_detail_scroll {
+                self.open_detail();
+                if let Some((_, s)) = self.detail.as_mut() {
+                    *s = scroll;
+                }
+            }
+        }
+    }
+
     fn load(&mut self, db: &Database, account: Option<i64>) -> Result<()> {
+        let same_page = self.loaded_page == self.page;
+        let prev_key = same_page
+            .then(|| {
+                self.selection
+                    .selected()
+                    .and_then(|i| self.visible.get(i))
+                    .and_then(|&row_idx| self.row_keys.get(row_idx))
+                    .cloned()
+            })
+            .flatten();
+        let prev_detail_scroll = if same_page {
+            self.detail.as_ref().map(|(_, s)| *s)
+        } else {
+            None
+        };
+        self.loaded_page = self.page;
         let page = self.page();
         self.info.clear();
         self.detail = None;
-        let id = if matches!(page.dataset, "calendar" | "sync") {
+        self.detail_max_scroll = 0;
+        self.row_keys.clear();
+        self.homework_overdue.clear();
+        let id = if matches!(page.dataset, "calendar" | "sync")
+            || (page.dataset == "rooms" && self.piano_mode)
+        {
             Some(0)
         } else {
             account
@@ -303,6 +368,24 @@ impl App {
         let mut rows = if let Some(id) = id {
             match page.dataset {
                 "sync" => db.sync_status(account.unwrap_or(0))?,
+                "rooms" if self.piano_mode => {
+                    let key =
+                        campus_sync::cache_key("rooms_piano", &piano_options(self.piano_date));
+                    self.info = match db.fetched_at(id, &key)? {
+                        Some(time) => {
+                            let suffix = db
+                                .sync_failure(id, &key)?
+                                .map_or_else(String::new, |reason| {
+                                    format!("  ·  最近更新失败：{}", sync_reason(&reason))
+                                });
+                            format!("本地缓存  {}{}", time_label(time), suffix)
+                        }
+                        None => {
+                            "暂无琴房缓存。按 +/- 切日期，a 切全部场地，p 返教室，r 查询。".into()
+                        }
+                    };
+                    db.rows(id, &key)?
+                }
                 dataset => {
                     let key = if dataset == "rooms" {
                         if self.room_key.is_none() {
@@ -334,7 +417,7 @@ impl App {
                             format!("本地缓存  {}{}", time_label(time), suffix)
                         }
                         None if dataset == "rooms" => {
-                            "暂无教室缓存。按 b 切换楼宇，+/- 改周次，r 查询。".into()
+                            "暂无教室缓存。按 p 看琴房，b 切换楼宇，+/- 改周次，r 查询。".into()
                         }
                         None => db.sync_failure(id, key)?.map_or_else(
                             || "暂无缓存。按 r 同步当前页。".into(),
@@ -402,11 +485,68 @@ impl App {
                     ]
                 })
                 .collect();
+            self.row_keys = courses
+                .iter()
+                .map(|c| format!("{}:{}:{}", c.course_code, c.location_index, c.weeks_mask))
+                .collect();
             self.schedule.courses = courses;
-            self.apply_filter();
+            self.finish_load(prev_key.as_deref(), prev_detail_scroll);
+            return Ok(());
+        }
+        if page.dataset == "rooms" && self.piano_mode {
+            let mut piano_rows = crate::from_rows::<campus_core::PianoRoom>(rows)?;
+            if !self.piano_all {
+                piano_rows.retain(|r| r.room_type == 1);
+            }
+            self.room_cells.clear();
+            self.room_monday = None;
+            self.download_ids.clear();
+            self.piano_hours = piano_rows
+                .iter()
+                .map(|r| {
+                    let mut hours = [0u8; 14];
+                    for (dst, src) in hours.iter_mut().zip(&r.hours) {
+                        *dst = *src;
+                    }
+                    hours
+                })
+                .collect();
+            self.rows = piano_rows
+                .iter()
+                .map(|r| {
+                    let title = if r.has_piano {
+                        format!("{} {}*", r.id, r.name)
+                    } else {
+                        format!("{} {}", r.id, r.name)
+                    };
+                    let free_hours = (0..14)
+                        .filter(|&i| r.hours.get(i) == Some(&1))
+                        .map(|i| format!("{:02}:00", i + 8))
+                        .collect::<Vec<_>>();
+                    let free_text = if free_hours.is_empty() {
+                        "当日暂无空闲整点".into()
+                    } else {
+                        free_hours.join("，")
+                    };
+                    let detail = format!(
+                        "日期  {}\n\n配钢琴  {}\n\n空闲整点  {}\n\n预约规则  单次最多 {} 小时，提前 {}–{} 天\n\n在线预约  https://xshdzx.bjtu.edu.cn/hdzx_v4/order#/",
+                        r.date,
+                        if r.has_piano { "是" } else { "否" },
+                        free_text,
+                        r.max_hour,
+                        r.min_before,
+                        r.max_before
+                    );
+                    self.download_ids.push(None);
+                    self.row_keys.push(format!("piano:{}:{}", r.date, r.id));
+                    vec![title, format!("上限{}h", r.max_hour), detail]
+                })
+                .collect();
+            self.finish_load(prev_key.as_deref(), prev_detail_scroll);
             return Ok(());
         }
         if page.dataset == "rooms" {
+            self.piano_hours.clear();
             self.room_cells = rows
                 .iter()
                 .map(|row| {
@@ -458,10 +598,17 @@ impl App {
                         }
                         .into(),
                     ]);
-                    self.download_ids.push(id);
+                    self.download_ids.push(id.clone());
+                    self.row_keys.push(id.unwrap_or_else(|| {
+                        format!(
+                            "{}:{}",
+                            course_name,
+                            campus_core::parse::scalar(&node["rpId"]).unwrap_or_default()
+                        )
+                    }));
                 }
             }
-            self.apply_filter();
+            self.finish_load(prev_key.as_deref(), prev_detail_scroll);
             return Ok(());
         }
         if page.dataset == "phyvlab" {
@@ -501,7 +648,7 @@ impl App {
                                 .map(|a| a.file_name.as_str())
                                 .collect::<Vec<_>>()
                                 .join("，");
-                            extra.push(format!("老师附件  {names}（按 d 下载至 ./phyvlab）"));
+                            extra.push(format!("老师附件  {names}（按 d 下载至系统下载文件夹）"));
                         }
                         if !detail.description.is_empty() {
                             extra.push(detail.description.clone());
@@ -513,6 +660,7 @@ impl App {
                             .is_some_and(|d| !d.attachments.is_empty())
                             .then(|| act.id.to_string()),
                     );
+                    self.row_keys.push(act.id.to_string());
                     vec![
                         crate::output::clean(&act.title),
                         crate::output::clean(&act.course_name),
@@ -526,7 +674,7 @@ impl App {
                     ]
                 })
                 .collect();
-            self.apply_filter();
+            self.finish_load(prev_key.as_deref(), prev_detail_scroll);
             return Ok(());
         }
         if page.dataset == "grades" {
@@ -534,6 +682,11 @@ impl App {
         }
         if page.dataset == "homework" {
             campus_core::parse::sort_homework(&mut rows);
+            let current = now();
+            self.homework_overdue = rows
+                .iter()
+                .map(|r| campus_core::parse::homework_is_overdue(r, current))
+                .collect();
         }
         let mut current_week = None;
         if page.dataset == "calendar" {
@@ -555,7 +708,7 @@ impl App {
                 row["term"].as_str() == term
                     && row["week"]
                         .as_u64()
-                        .is_some_and(|week| (1..=16).contains(&week))
+                        .is_some_and(|week| (1..=30).contains(&week))
             });
             rows.sort_by_key(|row| std::cmp::Reverse(row["week"].as_u64()));
         }
@@ -666,10 +819,11 @@ impl App {
                 {
                     cells[1].push_str(" 本周");
                 }
+                self.row_keys.push(campus_core::identity(page.dataset, row));
                 cells
             })
             .collect();
-        self.apply_filter();
+        self.finish_load(prev_key.as_deref(), prev_detail_scroll);
         Ok(())
     }
 
@@ -691,6 +845,21 @@ impl App {
             .collect();
         self.selection =
             TableState::default().with_selected((!self.visible.is_empty()).then_some(0));
+        if self.page().dataset == "grades" {
+            let grades =
+                campus_core::summarize_grades(self.visible.iter().map(|&i| &self.grades[i]));
+            self.grade_summary = match (grades.weighted_average, grades.gpa) {
+                (Some(mean), Some(gpa)) => {
+                    let label = if grades.estimated_average {
+                        "估算均分"
+                    } else {
+                        "加权均分"
+                    };
+                    format!("{label} {mean:.2}  GPA {gpa:.3}/4")
+                }
+                _ => "均分 —  GPA —".into(),
+            };
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -710,17 +879,23 @@ impl App {
         if let Some(index) = self.selection.selected() {
             let page = self.page();
             let row = &self.rows[self.visible[index]];
-            let mut detail = page
-                .fields
+            let piano_labels: &[(&str, &str)] = &[("room", "房间"), ("max_hour", "预约上限")];
+            let fields = if page.dataset == "rooms" && self.piano_mode {
+                piano_labels
+            } else {
+                page.fields
+            };
+            let mut detail = fields
                 .iter()
                 .zip(row)
                 .map(|((_, title), value)| format!("{title}  {value}"))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            if let Some(extra) = row.get(page.fields.len()).filter(|s| !s.is_empty()) {
+            if let Some(extra) = row.get(fields.len()).filter(|s| !s.is_empty()) {
                 detail.push_str("\n\n");
                 detail.push_str(extra);
             }
+            self.detail_max_scroll = 0;
             self.detail = Some((detail, 0));
         }
     }
@@ -741,15 +916,34 @@ impl App {
         loop {
             if let Some(rx) = &self.worker {
                 match rx.try_recv() {
-                    Ok(result) => {
+                    Ok(outcome) => {
                         self.worker = None;
-                        self.status = summarize(result);
-                        self.load(db, *account)?;
+                        match outcome {
+                            WorkerOutcome::Sync(result) => {
+                                self.status = summarize(result);
+                                self.load(db, *account)?;
+                            }
+                            WorkerOutcome::Download(result) => {
+                                self.status = summarize_download(result);
+                            }
+                            WorkerOutcome::DetailRefresh(result) => match result {
+                                Ok(_) => {
+                                    self.load(db, *account)?;
+                                    self.status = "作业详情已刷新。".into();
+                                }
+                                Err(err) => {
+                                    self.status = format!(
+                                        "作业已提交，但详情刷新失败：{}",
+                                        crate::output::friendly_error(&err)
+                                    );
+                                }
+                            },
+                        }
                         redraw = true;
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.worker = None;
-                        self.status = "同步中断。".into();
+                        self.status = "后台任务中断。".into();
                         redraw = true;
                     }
                     Err(TryRecvError::Empty) => {}
@@ -776,7 +970,10 @@ impl App {
                     .map_err(storage)?;
                 redraw = false;
             }
-            if !event::poll(Duration::from_millis(120)).map_err(storage)? {
+            let is_idle = self.worker.is_none()
+                && self.update_rx.is_none()
+                && (args.offline || account.is_some());
+            if !is_idle && !event::poll(Duration::from_millis(120)).map_err(storage)? {
                 if !args.offline && account.is_none() {
                     poll_ticks = poll_ticks.wrapping_add(1);
                     if poll_ticks.is_multiple_of(8)
@@ -794,11 +991,16 @@ impl App {
                 continue;
             }
             let event = event::read().map_err(storage)?;
-            redraw = true;
-            let Event::Key(key) = event else { continue };
+            let Event::Key(key) = event else {
+                if matches!(event, Event::Resize(_, _)) {
+                    redraw = true;
+                }
+                continue;
+            };
             if key.kind == KeyEventKind::Release {
                 continue;
             }
+            redraw = true;
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 return Ok(());
             }
@@ -818,20 +1020,68 @@ impl App {
                 self.apply_filter();
                 continue;
             }
-            if let Some((_, scroll)) = self.detail.as_mut() {
+            if self.detail.is_some() {
+                let max_scroll = self.detail_max_scroll;
                 match key.code {
                     KeyCode::Esc | KeyCode::Enter => self.detail = None,
-                    KeyCode::Down => *scroll = scroll.saturating_add(1),
-                    KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
-                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some((_, scroll)) = self.detail.as_mut() {
+                            *scroll = scroll.saturating_add(1).min(max_scroll);
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some((_, scroll)) = self.detail.as_mut() {
+                            *scroll = scroll.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some((_, scroll)) = self.detail.as_mut() {
+                            *scroll = scroll.saturating_add(10).min(max_scroll);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some((_, scroll)) = self.detail.as_mut() {
+                            *scroll = scroll.saturating_sub(10);
+                        }
+                    }
+                    KeyCode::Home => {
+                        if let Some((_, scroll)) = self.detail.as_mut() {
+                            *scroll = 0;
+                        }
+                    }
+                    KeyCode::End => {
+                        if let Some((_, scroll)) = self.detail.as_mut() {
+                            *scroll = max_scroll;
+                        }
+                    }
+                    KeyCode::Char('d')
+                        if matches!(
+                            self.page().dataset,
+                            "homework" | "courseware" | "phyvlab" | "mail"
+                        ) =>
+                    {
+                        self.download(args, paths, config, user.as_deref());
+                    }
                     KeyCode::Char('q') => return Ok(()),
                     _ => {}
                 }
                 continue;
             }
             let target = match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Esc => {
+                    if !self.filter.is_empty() {
+                        self.filter.clear();
+                        self.apply_filter();
+                    } else if self.page().dataset == "rooms" && self.piano_mode {
+                        self.piano_mode = false;
+                        self.load(db, *account)?;
+                    } else if self.page().dataset == "courses" && self.schedule.calendar {
+                        self.schedule.calendar = false;
+                        self.apply_filter();
+                    }
+                    None
+                }
                 KeyCode::Tab | KeyCode::Right => Some((self.page + 1) % PAGES.len()),
                 KeyCode::BackTab | KeyCode::Left => {
                     Some((self.page + PAGES.len() - 1) % PAGES.len())
@@ -920,11 +1170,19 @@ impl App {
                         *terminal = ratatui::try_init()
                             .inspect_err(|_| ratatui::restore())
                             .map_err(storage)?;
-                        if let Ok(Some(new_user)) = logged {
-                            *account = Some(db.account(&new_user)?);
-                            *user = Some(new_user);
-                            self.load(db, *account)?;
-                            self.sync_all(paths, config, user.as_deref());
+                        match logged {
+                            Ok(Some(new_user)) => {
+                                *account = Some(db.account(&new_user)?);
+                                *user = Some(new_user);
+                                self.load(db, *account)?;
+                                self.sync_all(paths, config, user.as_deref());
+                            }
+                            Ok(None) => {
+                                self.status = "已取消登录。".into();
+                            }
+                            Err(err) => {
+                                self.status = crate::output::friendly_error(&err);
+                            }
                         }
                     }
                     None
@@ -935,10 +1193,10 @@ impl App {
                     self.apply_filter();
                     None
                 }
-                KeyCode::Char(key @ ('+' | '-'))
+                KeyCode::Char(key @ ('+' | '=' | '-'))
                     if self.page().dataset == "courses" && self.schedule.calendar =>
                 {
-                    self.schedule.change_week(if key == '+' { 1 } else { -1 });
+                    self.schedule.change_week(if key == '-' { -1 } else { 1 });
                     self.apply_filter();
                     None
                 }
@@ -952,17 +1210,58 @@ impl App {
                     };
                     None
                 }
-                KeyCode::Char('[') if self.page().dataset == "rooms" => {
+                KeyCode::Char('p') if self.page().dataset == "rooms" => {
+                    self.piano_mode = !self.piano_mode;
+                    if self.worker.is_none() {
+                        self.status.clear();
+                    }
+                    self.load(db, *account)?;
+                    None
+                }
+                KeyCode::Char('a') if self.page().dataset == "rooms" && self.piano_mode => {
+                    self.piano_all = !self.piano_all;
+                    if self.worker.is_none() {
+                        self.status.clear();
+                    }
+                    self.load(db, *account)?;
+                    None
+                }
+                KeyCode::Char(key @ ('+' | '=' | '-'))
+                    if self.page().dataset == "rooms" && self.piano_mode =>
+                {
+                    let today = jiff::Timestamp::now()
+                        .to_zoned(campus_core::calendar::school_zone())
+                        .date();
+                    let delta = if key == '-' { -1i64 } else { 1i64 };
+                    if let Ok(candidate) =
+                        self.piano_date.checked_add(jiff::Span::new().days(delta))
+                        && let Ok(max_date) = today.checked_add(jiff::Span::new().days(15))
+                        && candidate >= today
+                        && candidate <= max_date
+                    {
+                        self.piano_date = candidate;
+                        if self.worker.is_none() {
+                            self.status.clear();
+                        }
+                        self.load(db, *account)?;
+                    }
+                    None
+                }
+                KeyCode::Char('[') if self.page().dataset == "rooms" && !self.piano_mode => {
                     self.first_room_day = self.first_room_day.saturating_sub(1);
                     None
                 }
-                KeyCode::Char(']') if self.page().dataset == "rooms" => {
+                KeyCode::Char(']') if self.page().dataset == "rooms" && !self.piano_mode => {
                     self.first_room_day = (self.first_room_day + 1).min(6);
                     None
                 }
-                KeyCode::Char(key @ ('b' | 'B' | '+' | '-')) if self.page().dataset == "rooms" => {
+                KeyCode::Char(key @ ('b' | 'B' | '+' | '=' | '-'))
+                    if self.page().dataset == "rooms" && !self.piano_mode =>
+                {
                     self.change_room(key);
-                    self.status.clear();
+                    if self.worker.is_none() {
+                        self.status.clear();
+                    }
                     self.load(db, *account)?;
                     None
                 }
@@ -988,10 +1287,10 @@ impl App {
         let Some((term, building, week)) = self.room_key.as_deref().and_then(room_query) else {
             return;
         };
-        let buildings = crate::buildings();
+        let buildings = crate::BUILDINGS;
         let index = buildings
             .iter()
-            .position(|entry| entry["id"] == building)
+            .position(|(id, _)| *id == building)
             .unwrap_or(0);
         let next = match key {
             'b' => (index + 1) % buildings.len(),
@@ -999,13 +1298,12 @@ impl App {
             _ => index,
         };
         let week = match key {
-            '+' => week.saturating_add(1).min(53),
+            '+' | '=' => week.saturating_add(1).min(53),
             '-' => week.saturating_sub(1).max(1),
             _ => week,
         };
-        if let Some(building) = buildings[next]["id"].as_str() {
-            self.room_key = Some(format!("rooms:{term}:{building}:{week}"));
-        }
+        let building = buildings[next].0;
+        self.room_key = Some(format!("rooms:{term}:{building}:{week}"));
     }
 
     fn download(&mut self, args: &Args, paths: &Paths, config: &Config, user: Option<&str>) {
@@ -1035,23 +1333,19 @@ impl App {
         let config = Config {
             values: config.values.clone(),
         };
-        let target_dir = if dataset == "phyvlab" {
-            std::path::PathBuf::from("phyvlab")
-        } else {
-            campus_db::paths::default_download_dir()
-        };
+        let target_dir = campus_db::paths::default_download_dir();
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         self.status = format!("正在下载至 {}…", target_dir.display());
         std::thread::spawn(move || {
             let result = (|| {
-                let db = open_database(&paths, &config)?;
+                let mut db = open_database(&paths, &config)?;
                 if dataset == "phyvlab" {
                     let act_id = id
                         .parse::<i64>()
                         .map_err(|_| Error::Malformed("phyvlab activity ID"))?;
                     let files = crate::phyvlab::download_attachments(
-                        &db,
+                        &mut db,
                         &paths,
                         &config,
                         &user,
@@ -1092,7 +1386,7 @@ impl App {
                     Ok(vec![file])
                 }
             })();
-            let _ = tx.send(result);
+            let _ = tx.send(WorkerOutcome::Download(result));
         });
     }
 
@@ -1140,9 +1434,25 @@ impl App {
 
         match outcome {
             Ok(Some(count)) => {
-                let _ = crate::transfer::refresh_homework_detail(db, paths, config, user, &id);
                 self.load(db, account)?;
-                self.status = format!("已上传提交「{title}」（{count} 个文件）。");
+                self.status = format!("已上传提交「{title}」（{count} 个文件），正在后台刷新详情…");
+                let (tx, rx) = mpsc::channel();
+                let bg_paths = paths.clone();
+                let bg_config = Config {
+                    values: config.values.clone(),
+                };
+                let bg_user = user.to_owned();
+                let bg_id = id.clone();
+                self.worker = Some(rx);
+                std::thread::spawn(move || {
+                    let result = (|| {
+                        let mut db = open_database(&bg_paths, &bg_config)?;
+                        crate::transfer::refresh_homework_detail(
+                            &mut db, &bg_paths, &bg_config, &bg_user, &bg_id,
+                        )
+                    })();
+                    let _ = tx.send(WorkerOutcome::DetailRefresh(result));
+                });
             }
             Ok(None) | Err(Error::Rejected(_)) => {
                 self.status = "已取消作业上传。".into();
@@ -1169,14 +1479,17 @@ impl App {
             .inspect_err(|_| ratatui::restore())
             .map_err(storage)?;
         match outcome {
-            Ok(Some(ref tag)) if tag.is_empty() => {
+            Ok(crate::update::TuiUpdateOutcome::Cancelled) => {
                 self.status = "已取消更新。".into();
             }
-            Ok(Some(tag)) => {
+            Ok(crate::update::TuiUpdateOutcome::Updated(tag)) => {
                 self.update_notice = None;
-                self.status = format!("更新流程已完成（{tag}）；如已原地替换请重启 campus。");
+                self.status = format!("已原地更新至 {tag}，请重启 campus。");
             }
-            Ok(None) => {
+            Ok(crate::update::TuiUpdateOutcome::Staged(tag)) => {
+                self.status = format!("已下载 {tag} 安装包至缓存目录，请按终端提示完成安装。");
+            }
+            Ok(crate::update::TuiUpdateOutcome::UpToDate) => {
                 self.update_notice = None;
                 self.status = format!("当前已是最新版本 {}。", env!("CARGO_PKG_VERSION"));
             }
@@ -1235,7 +1548,7 @@ impl App {
                     now(),
                 ))
             })();
-            let _ = tx.send(result);
+            let _ = tx.send(WorkerOutcome::Sync(result));
         });
     }
 
@@ -1244,8 +1557,21 @@ impl App {
             return;
         }
         let dataset = self.page().dataset;
-        if user.is_none() && dataset != "calendar" {
+        if user.is_none() && dataset != "calendar" && !(dataset == "rooms" && self.piano_mode) {
             self.status = "请先运行 campus auth login。".into();
+            return;
+        }
+        if dataset == "rooms" && self.piano_mode {
+            let options = piano_options(self.piano_date);
+            let label = format!("正在查询 {} 琴房…", self.piano_date);
+            self.spawn_sync(
+                paths,
+                config,
+                None,
+                vec!["rooms_piano".into()],
+                options,
+                &label,
+            );
             return;
         }
         let mut options = BTreeMap::new();
@@ -1336,7 +1662,7 @@ impl App {
         if let Some(notice_text) = legacy_notice {
             frame.render_widget(Paragraph::new(notice_text).style(self.style(AMBER)), notice);
         }
-        if area.width >= 88 {
+        if area.width >= 112 {
             frame.render_widget(
                 Tabs::new(
                     PAGES
@@ -1366,16 +1692,26 @@ impl App {
                 nav,
             );
         }
-        let title = if page.dataset == "rooms" {
+        let title = if page.dataset == "rooms" && self.piano_mode {
+            format!(
+                " 学活{} · {} ",
+                if self.piano_all {
+                    "全部场地"
+                } else {
+                    "琴房"
+                },
+                self.piano_date
+            )
+        } else if page.dataset == "rooms" {
             self.room_key
                 .as_deref()
                 .and_then(room_query)
                 .map(|(_, id, week)| {
-                    let name = crate::buildings()
-                        .into_iter()
-                        .find(|b| b["id"] == id)
-                        .map(|b| crate::output::cell(&b["name"]))
-                        .unwrap_or_else(|| id.to_owned());
+                    let name = crate::BUILDINGS
+                        .iter()
+                        .find(|(bid, _)| *bid == id)
+                        .map(|(_, name)| *name)
+                        .unwrap_or(id);
                     format!(" 教室 · {name} · 第 {week} 周 ")
                 })
                 .unwrap_or_else(|| " 教室 ".into())
@@ -1412,6 +1748,10 @@ impl App {
             let grid = frame_block.inner(body);
             frame.render_widget(frame_block, body);
             schedule_grid::draw(frame, grid, self);
+        } else if page.dataset == "rooms" && self.piano_mode {
+            let grid = frame_block.inner(body);
+            frame.render_widget(frame_block, body);
+            rooms_grid::draw_piano(frame, grid, self);
         } else if page.dataset == "rooms" {
             let grid = frame_block.inner(body);
             frame.render_widget(frame_block, body);
@@ -1427,13 +1767,17 @@ impl App {
                 }
             };
             let colored = self.colored;
-            let current = now();
             let data = self.visible.iter().map(|&i| {
                 let row = &self.rows[i];
                 let current_week = page.dataset == "calendar" && row[1].ends_with(" 本周");
+                let overdue = self.homework_overdue.get(i).copied().unwrap_or(false);
                 Row::new(columns.iter().map(|&j| {
                     let color = if page.dataset == "homework" && page.fields[j].0 == "subStatus" {
-                        homework_submission_color(&row[j], Some(&row[2]), current)
+                        if overdue {
+                            Some(MUTED)
+                        } else {
+                            submission_color(&row[j])
+                        }
                     } else if page.dataset == "phyvlab" && page.fields[j].0 == "status_label" {
                         submission_color(&row[j])
                     } else if page.dataset == "mail" && page.fields[j].0 == "is_read" {
@@ -1451,13 +1795,28 @@ impl App {
             });
             let headers = Row::new(columns.iter().map(|&i| page.fields[i].1))
                 .style(self.style(CYAN).add_modifier(Modifier::BOLD));
-            let layout = (0..columns.len()).map(|i| {
-                Constraint::Fill(if i == 0 && page.dataset != "calendar" {
-                    2
-                } else {
-                    1
+            let layout: Vec<Constraint> = columns
+                .iter()
+                .enumerate()
+                .map(|(pos, &col)| {
+                    if page.dataset == "mail" {
+                        match page.fields[col].0 {
+                            "is_read" => Constraint::Length(6),
+                            "subject" => Constraint::Fill(3),
+                            "sender" => Constraint::Fill(2),
+                            "has_attachments" => Constraint::Length(6),
+                            "sent_at" => Constraint::Length(19),
+                            _ => Constraint::Fill(1),
+                        }
+                    } else {
+                        Constraint::Fill(if pos == 0 && page.dataset != "calendar" {
+                            2
+                        } else {
+                            1
+                        })
+                    }
                 })
-            });
+                .collect();
             let highlight = if colored {
                 Style::default()
                     .bg(SELECTION)
@@ -1474,20 +1833,10 @@ impl App {
             frame.render_stateful_widget(table, body, &mut self.selection);
         }
         if page.dataset == "grades" && summary.height > 0 {
-            let grades =
-                campus_core::summarize_grades(self.visible.iter().map(|&i| &self.grades[i]));
-            let text = match (grades.weighted_average, grades.gpa) {
-                (Some(mean), Some(gpa)) => {
-                    let label = if grades.estimated_average {
-                        "估算均分"
-                    } else {
-                        "加权均分"
-                    };
-                    format!("{label} {mean:.2}  GPA {gpa:.3}/4")
-                }
-                _ => "均分 —  GPA —".into(),
-            };
-            frame.render_widget(Paragraph::new(text).style(self.style(BLUE)), summary);
+            frame.render_widget(
+                Paragraph::new(self.grade_summary.as_str()).style(self.style(BLUE)),
+                summary,
+            );
         }
         let caption = if !self.status.is_empty() {
             &self.status
@@ -1507,7 +1856,14 @@ impl App {
         let help = if self.editing {
             format!("/ {}  ·  Enter 确认  Esc 清除", self.filter)
         } else if self.detail.is_some() {
-            "↑↓ 滚动   Esc 返回   q 退出".into()
+            let dl = if !offline
+                && matches!(page.dataset, "homework" | "courseware" | "phyvlab" | "mail")
+            {
+                "   d 下载"
+            } else {
+                ""
+            };
+            format!("j/k/↑↓ 滚动   Home/End 首尾{dl}   Esc 返回   q 退出")
         } else if page.dataset == "courses" {
             let primary = if self.schedule.calendar {
                 "v 列表   +/- 周次   [/] 看日期"
@@ -1516,11 +1872,18 @@ impl App {
             };
             let sync = if offline { "" } else { "   r 同步" };
             format!("{primary}   ↑↓ 选课   Enter 详情   / 筛选{sync}   q 退出")
+        } else if page.dataset == "rooms" && self.piano_mode {
+            if offline {
+                "p 教学楼   a 全部/琴房   +/- 日期   Enter 详情   / 筛选   ↑↓ 选行   q 退出"
+            } else {
+                "p 教学楼   a 全部/琴房   +/- 日期   r 查琴房   Enter 详情   / 筛选   ↑↓ 选行   q 退出"
+            }
+            .into()
         } else if page.dataset == "rooms" {
             if offline {
-                "b/B 楼宇   +/- 周次   [/] 看日期   ↑↓ 选教室"
+                "p 琴房   b/B 楼宇   +/- 周次   [/] 看日期   ↑↓ 选教室   q 退出"
             } else {
-                "b/B 楼宇   +/- 周次   [/] 看日期   r 查教室   ↑↓ 选教室"
+                "p 琴房   b/B 楼宇   +/- 周次   [/] 看日期   r 查教室   ↑↓ 选教室   q 退出"
             }
             .into()
         } else if page.dataset == "homework" && !offline {
@@ -1530,7 +1893,7 @@ impl App {
         } else if page.dataset == "courseware" && !offline {
             "↑↓ 选文件   / 筛选   d 下载至下载文件夹   r 同步   q 退出".into()
         } else if page.dataset == "phyvlab" && !offline {
-            "↑↓ 选行   Enter 详情   l 登录   d 下附件(./phyvlab)   / 筛选   r 同步   q 退出".into()
+            "↑↓ 选行   Enter 详情   l 登录   d 下附件(下载文件夹)   / 筛选   r 同步   q 退出".into()
         } else if offline {
             "←→/Tab 切页   ↑↓ 选行   Enter 详情   / 筛选   q 退出".into()
         } else {
@@ -1542,7 +1905,10 @@ impl App {
                 .style(self.style(MUTED)),
             controls,
         );
-        if let Some((content, scroll)) = &self.detail {
+        let cyan_style = self.style(CYAN);
+        let title_style = self.style(TEXT).add_modifier(Modifier::BOLD);
+        let colored = self.colored;
+        if let Some((content, scroll)) = self.detail.as_mut() {
             let [_, box_area, _] = Layout::vertical([
                 Constraint::Percentage(12),
                 Constraint::Percentage(76),
@@ -1556,14 +1922,36 @@ impl App {
             ])
             .areas(box_area);
             frame.render_widget(Clear, box_area);
+            let inner_width = usize::from(box_area.width.saturating_sub(2).max(1));
+            let inner_height = usize::from(box_area.height.saturating_sub(2).max(1));
+            let total_lines: usize = content
+                .split('\n')
+                .map(|line| {
+                    let w = unicode_width::UnicodeWidthStr::width(line);
+                    w.max(1).div_ceil(inner_width)
+                })
+                .sum();
+            let max_scroll = total_lines
+                .saturating_sub(inner_height)
+                .min(u16::MAX as usize) as u16;
+            self.detail_max_scroll = max_scroll;
+            if *scroll > max_scroll {
+                *scroll = max_scroll;
+            }
+            let clamped_scroll = *scroll;
+            let content_ref = content.as_str();
             let text = if matches!(page.dataset, "homework" | "phyvlab") {
                 const LABELS: &[&str] = &["提交状态  ", "状态  "];
                 let due = (page.dataset == "homework")
-                    .then(|| content.lines().find_map(|line| line.strip_prefix("截止  ")))
+                    .then(|| {
+                        content_ref
+                            .lines()
+                            .find_map(|line| line.strip_prefix("截止  "))
+                    })
                     .flatten();
                 let current = now();
                 Text::from(
-                    content
+                    content_ref
                         .lines()
                         .map(|line| {
                             if let Some((label, status)) = LABELS
@@ -1571,9 +1959,14 @@ impl App {
                                 .find_map(|label| line.strip_prefix(label).map(|s| (*label, s)))
                                 && let Some(color) = homework_submission_color(status, due, current)
                             {
+                                let style = if colored {
+                                    Style::default().fg(color)
+                                } else {
+                                    Style::default()
+                                };
                                 return Line::from(vec![
                                     Span::raw(label),
-                                    Span::styled(status, self.style(color)),
+                                    Span::styled(status, style),
                                 ]);
                             }
                             Line::raw(line)
@@ -1581,25 +1974,28 @@ impl App {
                         .collect::<Vec<_>>(),
                 )
             } else {
-                Text::from(content.as_str())
+                Text::from(content_ref)
             };
             frame.render_widget(
                 Paragraph::new(text)
-                    .scroll((*scroll, 0))
+                    .scroll((clamped_scroll, 0))
                     .block(
                         Block::bordered()
                             .border_type(BorderType::Rounded)
-                            .border_style(self.style(CYAN))
-                            .title(Span::styled(
-                                format!(" {}详情 ", page.title),
-                                self.style(TEXT).add_modifier(Modifier::BOLD),
-                            )),
+                            .border_style(cyan_style)
+                            .title(Span::styled(format!(" {}详情 ", page.title), title_style)),
                     )
                     .wrap(Wrap { trim: false }),
                 box_area,
             );
         }
     }
+}
+
+fn piano_options(date: jiff::civil::Date) -> BTreeMap<String, String> {
+    let mut options = BTreeMap::new();
+    options.insert("date".into(), date.to_string());
+    options
 }
 
 fn room_query(key: &str) -> Option<(&str, &str, u8)> {
@@ -1688,12 +2084,31 @@ fn sync_reason(reason: &str) -> String {
         .unwrap_or_else(|| crate::output::clean(reason))
 }
 
-fn summarize(result: Result<Vec<Value>>) -> String {
+fn summarize_download(result: Result<Vec<Value>>) -> String {
     match result {
         Ok(rows) => {
+            if rows.len() > 1 {
+                if let Some(path) = rows.first().and_then(|v| v["path"].as_str()) {
+                    return format!(
+                        "已下载 {} 个文件（首个：{}）",
+                        rows.len(),
+                        crate::output::clean(path)
+                    );
+                }
+                return format!("已下载 {} 个文件。", rows.len());
+            }
             if let Some(path) = rows.first().and_then(|v| v["path"].as_str()) {
                 return format!("已下载 {}", crate::output::clean(path));
             }
+            "下载完成。".into()
+        }
+        Err(e) => crate::output::friendly_error(&e),
+    }
+}
+
+fn summarize(result: Result<Vec<Value>>) -> String {
+    match result {
+        Ok(rows) => {
             let failures = rows
                 .iter()
                 .filter(|r| r["status"] != "success")

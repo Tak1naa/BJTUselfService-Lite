@@ -24,7 +24,10 @@ pub struct Paths {
 impl Paths {
     pub fn discover() -> Result<Self> {
         let dir = |env: &str, default: PathBuf| -> Result<PathBuf> {
-            let p = std::env::var_os(env).map(PathBuf::from).unwrap_or(default);
+            let p = std::env::var_os(env)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(default);
             if !p.is_absolute() {
                 return Err(Error::Usage(format!("{env} must be absolute")));
             }
@@ -147,11 +150,17 @@ pub struct SyncLock {
 }
 impl SyncLock {
     pub fn acquire(paths: &Paths) -> Result<Self> {
-        private_dir(&paths.runtime)?;
-        let file = private_file(&paths.runtime.join("sync.lock"))?;
+        private_dir(&paths.data)?;
+        let file = private_file(&paths.data.join("sync.lock"))?;
         #[cfg(unix)]
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| Error::Busy)?;
+        loop {
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) => return Err(Error::Busy),
+                Err(err) => return Err(storage(err)),
+            }
+        }
         #[cfg(windows)]
         file.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => Error::Busy,

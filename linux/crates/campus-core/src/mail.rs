@@ -64,10 +64,25 @@ fn check_coremail_ok(body: &str) -> Result<Value> {
     let Some(obj) = root.as_object() else {
         return Err(Error::Malformed("mailbox JSON object"));
     };
-    if obj.get("code").and_then(|v| v.as_str()) != Some("S_OK") {
+    let code = obj.get("code").and_then(|v| v.as_str()).unwrap_or_default();
+    if code == "S_OK" {
+        return Ok(root);
+    }
+    let upper = code.to_ascii_uppercase();
+    if upper.contains("SESSION")
+        || upper.contains("UNAUTH")
+        || upper.contains("SECURITY")
+        || upper.contains("LOGIN")
+        || upper == "FA_NEED_LOGIN"
+        || upper.is_empty()
+    {
         return Err(Error::SessionExpired);
     }
-    Ok(root)
+    if upper.contains("NOT_FOUND") || upper.contains("INVALID_MID") || upper.contains("INVALID_FID")
+    {
+        return Err(Error::NoData);
+    }
+    Err(Error::Malformed("mailbox error code"))
 }
 
 /// Parses Coremail `mbox:listMessages` JSON response into inbox summaries.
@@ -158,12 +173,27 @@ pub fn parse_message(body: &str, fallback_id: &str) -> Result<MailMessage> {
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_id)
         .to_owned();
-    let body_html = mail
-        .get("mainPartData")
+    let main_part = mail.get("mainPartData");
+    let body_raw = main_part
         .and_then(|v| v.get("content"))
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let body_text = parse::homework_text(body_html);
+    let content_type = main_part
+        .and_then(|v| v.get("contentType"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let body_text = if content_type.to_ascii_lowercase().starts_with("text/plain") {
+        body_raw
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    } else {
+        parse::homework_text(body_raw)
+    };
 
     let attachments = mail
         .get("attachments")

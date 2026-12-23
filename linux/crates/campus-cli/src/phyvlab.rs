@@ -62,8 +62,10 @@ pub fn run(
                 ));
             }
             let user = user.ok_or(Error::SessionExpired)?;
-            let dir = output.as_deref().unwrap_or(Path::new("."));
-            let data = download_attachments(db, paths, config, user, *id, dir)?;
+            let dir = output
+                .clone()
+                .unwrap_or_else(campus_db::paths::default_download_dir);
+            let data = download_attachments(db, paths, config, user, *id, &dir)?;
             emit(args, "phyvlab download", Some(user), data)?;
             Ok(0)
         }
@@ -427,19 +429,26 @@ fn read_show(
     let user_str = user.ok_or(Error::SessionExpired)?;
     let account = db.account(user_str)?;
     let mut warnings = Vec::new();
-    let (mut fetched, mut source) = ensure_dataset_fresh(
-        args,
-        db,
-        paths,
-        config,
-        user,
-        account,
-        "phyvlab",
-        "phyvlab",
-        &BTreeMap::new(),
-        &mut warnings,
-    )?;
     let mut activities: Vec<PhyVlabActivity> = from_rows(db.rows(account, "phyvlab")?)?;
+    let (mut fetched, mut source) =
+        if !args.offline && args.refresh && activities.iter().any(|a| a.id == id) {
+            (db.fetched_at(account, "phyvlab")?, "cache")
+        } else {
+            let res = ensure_dataset_fresh(
+                args,
+                db,
+                paths,
+                config,
+                user,
+                account,
+                "phyvlab",
+                "phyvlab",
+                &BTreeMap::new(),
+                &mut warnings,
+            )?;
+            activities = from_rows(db.rows(account, "phyvlab")?)?;
+            res
+        };
     let idx = activities
         .iter()
         .position(|a| a.id == id)
@@ -536,12 +545,12 @@ fn fetch_and_cache_detail(
         .collect::<Result<_>>()?;
     let current = now();
     campus_sync::save_transport_jar(db, &transport, &v, account, "phyvlab", current)?;
-    db.save(account, "phyvlab", &rows, current)?;
+    db.patch_rows(account, "phyvlab", &rows)?;
     Ok(())
 }
 
 pub(crate) fn download_attachments(
-    db: &Database,
+    db: &mut Database,
     paths: &Paths,
     config: &Config,
     user: &str,
@@ -562,27 +571,53 @@ pub(crate) fn download_attachments(
         .into_iter()
         .find(|a| a.id == id)
         .ok_or(Error::NoData)?;
-    let results = runtime()?.block_on(async {
+    let (results, fetched_detail) = runtime()?.block_on(async {
         let client = PhyVlabClient {
             transport: &transport,
         };
         let creds_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
         ensure_ready(&client, creds_ref).await?;
+        let mut fetched_detail = None;
         let detail = match activity.detail {
             Some(ref d) => d.clone(),
-            None => client.fetch_assignment_detail(&activity).await?,
+            None => {
+                let res = client.fetch_assignment_detail(&activity).await;
+                let d = if matches!(res, Err(Error::SessionExpired)) {
+                    transport.clear();
+                    ensure_ready(&client, creds_ref).await?;
+                    client.fetch_assignment_detail(&activity).await?
+                } else {
+                    res?
+                };
+                fetched_detail = Some(d.clone());
+                d
+            }
         };
         if detail.attachments.is_empty() {
             return Err(Error::NoData);
         }
+        std::fs::create_dir_all(dir).map_err(campus_db::storage)?;
         let mut out = Vec::with_capacity(detail.attachments.len());
+        let mut retried = false;
         for attachment in &detail.attachments {
             let dest = unique_dest(dir, &safe_name(&attachment.file_name));
-            let bytes = client.download_attachment(attachment, &dest).await?;
+            let res = client.download_attachment(attachment, &dest).await;
+            let bytes = match res {
+                Err(Error::SessionExpired) if !retried => {
+                    retried = true;
+                    transport.clear();
+                    ensure_ready(&client, creds_ref).await?;
+                    client.download_attachment(attachment, &dest).await?
+                }
+                other => other?,
+            };
             out.push(json!({"path": dest, "bytes": bytes}));
         }
-        Ok::<_, Error>(out)
+        Ok::<_, Error>((out, fetched_detail))
     })?;
+    if let Some(detail) = fetched_detail {
+        update_cached_detail(db, account, id, &detail)?;
+    }
     campus_sync::save_transport_jar(db, &transport, &v, account, "phyvlab", now())?;
     Ok(json!(results))
 }
@@ -605,9 +640,23 @@ fn upload_draft(
     }
     let mut loaded = Vec::with_capacity(files.len());
     for path in files {
+        let meta = std::fs::metadata(path).map_err(campus_db::storage)?;
+        if !meta.is_file() {
+            return Err(Error::Usage(format!(
+                "not a regular file: {}",
+                path.display()
+            )));
+        }
+        if meta.len() > 100 * 1024 * 1024 {
+            return Err(Error::Usage(format!(
+                "file exceeds 100 MiB limit: {}",
+                path.display()
+            )));
+        }
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Usage("invalid upload file name".into()))?
             .to_owned();
         let bytes = std::fs::read(path).map_err(campus_db::storage)?;
@@ -682,32 +731,27 @@ fn finalize_submission(
         let creds_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
         ensure_ready(&client, creds_ref).await?;
         let form = client.finalization_form(id).await?;
-        if let Some(statement) = form.statement.as_deref() {
-            if !yes {
-                if !io::stdin().is_terminal() {
-                    return Err(Error::Usage(
-                        "phyvlab finalize requires --yes to confirm submission statement".into(),
-                    ));
-                }
-                eprintln!("提交声明：{statement}");
-                eprint!("确认最终提交？输入 yes 继续: ");
-                let mut answer = String::new();
-                io::stdin()
-                    .read_line(&mut answer)
-                    .map_err(campus_db::storage)?;
-                if !answer.trim().eq_ignore_ascii_case("yes") {
-                    return Err(Error::Rejected("已取消最终提交"));
-                }
-            }
-            client.finalize(id, Some(statement)).await
-        } else {
-            if !yes && !io::stdin().is_terminal() {
+        if !yes {
+            use std::io::Write;
+            if !io::stdin().is_terminal() {
                 return Err(Error::Usage(
                     "phyvlab finalize requires --yes in non-interactive mode".into(),
                 ));
             }
-            client.finalize(id, None).await
+            if let Some(statement) = form.statement.as_deref() {
+                eprintln!("提交声明：{statement}");
+            }
+            eprint!("确认最终提交？输入 yes 继续: ");
+            io::stderr().flush().map_err(campus_db::storage)?;
+            let mut answer = String::new();
+            io::stdin()
+                .read_line(&mut answer)
+                .map_err(campus_db::storage)?;
+            if !answer.trim().eq_ignore_ascii_case("yes") {
+                return Err(Error::Rejected("已取消最终提交"));
+            }
         }
+        client.finalize(id, form.statement.as_deref()).await
     })?;
     update_cached_detail(db, account, id, &detail)?;
     campus_sync::save_transport_jar(db, &transport, &v, account, "phyvlab", now())?;
@@ -741,7 +785,7 @@ fn update_cached_detail(
             .into_iter()
             .map(|a| serde_json::to_value(a).map_err(|_| Error::Malformed("model serialization")))
             .collect::<Result<_>>()?;
-        db.save(account, "phyvlab", &rows, now())?;
+        db.patch_rows(account, "phyvlab", &rows)?;
     }
     Ok(())
 }

@@ -183,6 +183,140 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), rows_area);
 }
 
+const PIANO_HOURS: usize = 14;
+const PIANO_LABEL: u16 = 18;
+const PIANO_STATES: [(Color, &str, &str); 5] = [
+    (Color::Reset, "?", "未知"),
+    (Color::Reset, ".", "空闲"),
+    (Color::Rgb(216, 204, 86), "o", "申请"),
+    (Color::Rgb(228, 104, 104), "#", "占用"),
+    (Color::Rgb(128, 128, 128), "x", "锁定"),
+];
+
+fn piano_cell(state: u8, width: u16, colored: bool) -> Span<'static> {
+    let (color, symbol, _) = PIANO_STATES[usize::from(state).min(PIANO_STATES.len() - 1)];
+    if colored && color != Color::Reset {
+        Span::styled(
+            center(symbol, width),
+            Style::default().bg(color).fg(Color::Black),
+        )
+    } else {
+        Span::styled(
+            center(symbol, width),
+            if colored {
+                Style::default().fg(MUTED)
+            } else {
+                Style::default()
+            },
+        )
+    }
+}
+
+fn trim_label(text: &str, max_width: u16, selected: bool) -> String {
+    let mut label = if selected {
+        "› ".to_owned()
+    } else {
+        "  ".to_owned()
+    };
+    let mut width = 2;
+    for ch in text.chars() {
+        let char_width = ch.width().unwrap_or(0);
+        if width + char_width > usize::from(max_width) {
+            break;
+        }
+        label.push(ch);
+        width += char_width;
+    }
+    label.push_str(&" ".repeat(usize::from(max_width) - width));
+    label
+}
+
+pub(super) fn draw_piano(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    if area.height < 4 || area.width < PIANO_LABEL + PIANO_HOURS as u16 + 2 {
+        frame.render_widget(Paragraph::new("请放大终端以查看琴房时段表。"), area);
+        return;
+    }
+    let available = area.width - PIANO_LABEL;
+    let slot_width = (available / PIANO_HOURS as u16).clamp(1, 4);
+    let [header, rows_area, legend_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let heading = app.style(BLUE).add_modifier(Modifier::BOLD);
+    let separator = app.style(MUTED);
+    let mut hdr = vec![Span::styled(
+        trim_label("房间 (*配钢琴)", PIANO_LABEL, false),
+        heading,
+    )];
+    for h in 8..22 {
+        let title = if slot_width >= 2 {
+            format!("{h:02}")
+        } else {
+            format!("{}", h % 10)
+        };
+        hdr.push(Span::styled(center(&title, slot_width), heading));
+    }
+    frame.render_widget(Paragraph::new(Line::from(hdr)), header);
+
+    let mut legend = Vec::new();
+    for state in 1u8..=4 {
+        let (_, _, label) = PIANO_STATES[usize::from(state)];
+        legend.push(piano_cell(state, 1, app.colored));
+        legend.push(Span::raw(format!(" {label}  ")));
+    }
+    legend.push(Span::styled(
+        "│ * 配钢琴  预约 https://xshdzx.bjtu.edu.cn/hdzx_v4/order#/",
+        separator,
+    ));
+    frame.render_widget(Paragraph::new(Line::from(legend)), legend_area);
+
+    let selected = app.selection.selected().unwrap_or(0);
+    let rows_fit = usize::from(rows_area.height);
+    let mut offset = app
+        .selection
+        .offset()
+        .min(app.visible.len().saturating_sub(rows_fit));
+    if selected < offset {
+        offset = selected;
+    } else if selected >= offset + rows_fit {
+        offset = selected + 1 - rows_fit;
+    }
+    *app.selection.offset_mut() = offset;
+
+    let mut lines = Vec::new();
+    for (index, row_id) in app
+        .visible
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(offset)
+        .take(rows_fit)
+    {
+        let fields = &app.rows[row_id];
+        let mut row = vec![Span::styled(
+            trim_label(&fields[0], PIANO_LABEL, index == selected),
+            if index == selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            },
+        )];
+        let hours = app
+            .piano_hours
+            .get(row_id)
+            .copied()
+            .unwrap_or([0; PIANO_HOURS]);
+        for state in hours {
+            row.push(piano_cell(state, slot_width, app.colored));
+        }
+        lines.push(Line::from(row));
+    }
+    frame.render_widget(Paragraph::new(lines), rows_area);
+}
+
 pub(super) fn monday(
     weeks: &[campus_core::AcademicWeek],
     term: &str,

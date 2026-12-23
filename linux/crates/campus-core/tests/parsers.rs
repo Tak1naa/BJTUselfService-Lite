@@ -93,3 +93,41 @@ fn sports_group_carry() {
     assert_eq!(types[1]["course_type"], "pe");
     assert_eq!(types[2]["course_type"], "limited");
 }
+
+#[test]
+fn xshdzx_piano_rooms_filter_and_hours() {
+    let meta = r#"{
+        "room": {
+            "roomList": [301, 404, 414],
+            "rooms": {
+                "301": {"id": 301, "name": "多功能厅", "type": 2, "max_hour": 14, "min_before": 5, "max_before": 15},
+                "404": {"id": 404, "name": "单技琴房1", "type": 1, "max_hour": 2, "min_before": 1, "max_before": 15},
+                "414": {"id": 414, "name": "单技琴房11", "type": 1, "max_hour": 2, "min_before": 1, "max_before": 15}
+            }
+        }
+    }"#;
+    let tables = r#"{
+        "dateList": ["2026-12-22"],
+        "roomList": [301, 404, 414],
+        "roomTables": {
+            "2026-12-22_301": {"date": "2026-12-22", "room_id": 301, "hourTable": {"8": 3}},
+            "2026-12-22_404": {"date": "2026-12-22", "room_id": 404, "hourTable": {"8": 1, "9": 2, "10": 3, "11": 4}},
+            "2026-12-22_414": {"date": "2026-12-22", "room_id": 414, "hourTable": {"8": 3, "21": 1}}
+        }
+    }"#;
+    let piano_only = parse::piano_rooms(meta, tables, false).unwrap();
+    assert_eq!(piano_only.len(), 2);
+    assert_eq!(piano_only[0].id, 404);
+    assert!(!piano_only[0].has_piano);
+    assert_eq!(piano_only[0].hours.len(), 14);
+    assert_eq!(&piano_only[0].hours[..5], &[1, 2, 3, 4, 0]);
+    assert_eq!(piano_only[1].id, 414);
+    assert!(piano_only[1].has_piano);
+    assert_eq!(piano_only[1].hours[0], 3);
+    assert_eq!(piano_only[1].hours[13], 1);
+
+    let all = parse::piano_rooms(meta, tables, true).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].name, "多功能厅");
+    assert!(parse::piano_rooms(r#"{"_success":false}"#, tables, false).is_err());
+}

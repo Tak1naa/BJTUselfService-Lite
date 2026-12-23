@@ -7,11 +7,29 @@ pub fn school_zone() -> TimeZone {
     TimeZone::fixed(Offset::from_hours(8).unwrap())
 }
 pub fn parse_exam(value: &str) -> Option<(i64, i64, String)> {
-    let date_re = regex::Regex::new(
-        r"([0-9]{4})\s*(?:[-/.]|年)\s*([0-9]{1,2})\s*(?:[-/.]|月)\s*([0-9]{1,2})\s*日?",
-    )
-    .unwrap();
-    let clock = regex::Regex::new(r"([0-9]{1,2})\s*[:：]\s*([0-9]{2})").unwrap();
+    static DATE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static CLOCK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RANGE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WEEKDAY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let date_re = DATE_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"([0-9]{4})\s*(?:[-/.]|年)\s*([0-9]{1,2})\s*(?:[-/.]|月)\s*([0-9]{1,2})\s*日?",
+        )
+        .unwrap()
+    });
+    let clock =
+        CLOCK_RE.get_or_init(|| regex::Regex::new(r"([0-9]{1,2})\s*[:：]\s*([0-9]{2})").unwrap());
+    let range_re = RANGE_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"[0-9]{1,2}\s*[:：]\s*[0-9]{2}(?:\s*(?:-|—|~|～|至)\s*[0-9]{1,2}\s*[:：]\s*[0-9]{2})?",
+        )
+        .unwrap()
+    });
+    let weekday = WEEKDAY_RE.get_or_init(|| {
+        regex::Regex::new(r"[（(]\s*(?:星期|周)?[一二三四五六日天]\s*[)）]").unwrap()
+    });
+
     let found = date_re.captures(value)?;
     let date = Date::new(
         found[1].parse().ok()?,
@@ -47,10 +65,7 @@ pub fn parse_exam(value: &str) -> Option<(i64, i64, String)> {
     } else {
         start + 7200
     };
-    let location = clock.replace_all(tail, " ");
-    let joiner = regex::Regex::new(r"\s*(?:-|—|~|～|至)\s*").unwrap();
-    let location = joiner.replace_all(&location, " ");
-    let weekday = regex::Regex::new(r"[（(]\s*(?:星期|周)?[一二三四五六日天]\s*[)）]").unwrap();
+    let location = range_re.replace(tail, " ");
     let location = weekday.replace_all(&location, " ");
     let location = location
         .split_whitespace()
@@ -80,12 +95,56 @@ pub fn term_at(weeks: &[AcademicWeek], fetched_at: i64) -> Option<&str> {
         .ok()?
         .to_zoned(school_zone())
         .date();
-    weeks
+    let parsed: Vec<(Date, &str)> = weeks
         .iter()
         .filter_map(|w| Some((w.monday.parse::<Date>().ok()?, w.term.as_str())))
+        .collect();
+    // 1. Inside an active teaching week.
+    if let Some((_, term)) = parsed.iter().find(|(monday, _)| {
+        monday
+            .checked_add(jiff::Span::new().days(7))
+            .is_ok_and(|end| date >= *monday && date < end)
+    }) {
+        return Some(*term);
+    }
+    // 2. Between terms: if an upcoming term exists and the previous term has ended
+    //    (more than 7 days past its last week), prefer the nearest upcoming term.
+    let latest_past = parsed
+        .iter()
         .filter(|(monday, _)| *monday <= date)
         .max_by_key(|(monday, _)| *monday)
-        .map(|(_, term)| term)
+        .copied();
+    let earliest_future = parsed
+        .iter()
+        .filter(|(monday, _)| *monday > date)
+        .min_by_key(|(monday, _)| *monday)
+        .copied();
+    match (latest_past, earliest_future) {
+        (Some((past_mon, past_term)), Some((future_mon, future_term))) => {
+            if past_term == future_term {
+                Some(past_term)
+            } else {
+                // Previous term ended if date is >= past_mon + 7d.
+                let prev_ended = past_mon
+                    .checked_add(jiff::Span::new().days(7))
+                    .is_ok_and(|end| date >= end);
+                if prev_ended {
+                    let days_since = (date - past_mon).get_days();
+                    let days_until = (future_mon - date).get_days();
+                    if days_until <= days_since {
+                        Some(future_term)
+                    } else {
+                        Some(past_term)
+                    }
+                } else {
+                    Some(past_term)
+                }
+            }
+        }
+        (Some((_, past_term)), None) => Some(past_term),
+        (None, Some((_, future_term))) => Some(future_term),
+        (None, None) => None,
+    }
 }
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -108,6 +167,18 @@ pub fn fold(s: &str) -> String {
     out.push_str("\r\n");
     out
 }
+fn stable_uid_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
 /// Emit each actual occurrence; explicit dates preserve holiday / shifted week mapping.
 pub fn ics(
     courses: &[Course],
@@ -126,19 +197,33 @@ pub fn ics(
         .map_err(|_| Error::Malformed("timestamp"))?
         .strftime("%Y%m%dT%H%M%SZ")
         .to_string();
-    for (i, c) in courses.iter().enumerate() {
-        for w in weeks
-            .iter()
-            .filter(|w| range.contains(&w.week) && c.in_week(w.week))
-        {
+    let parsed_weeks: Vec<(&AcademicWeek, Date)> = weeks
+        .iter()
+        .filter(|w| range.contains(&w.week))
+        .map(|w| {
             let monday = w
                 .monday
                 .parse::<Date>()
                 .map_err(|_| Error::Malformed("week date"))?;
+            Ok((w, monday))
+        })
+        .collect::<Result<_>>()?;
+    for c in courses {
+        let weekday = c.weekday();
+        if !(1..=7).contains(&weekday) {
+            continue;
+        }
+        let (a, b) = c.time_range(true).ok_or(Error::Malformed("course slot"))?;
+        let loc_idx = c.location_index.to_string();
+        let mask_str = c.weeks_mask.to_string();
+        let uid_hash = stable_uid_hash(&[&c.course_code, &loc_idx, &mask_str, &c.place, &c.name]);
+        for &(w, monday) in &parsed_weeks {
+            if !c.in_week(w.week) {
+                continue;
+            }
             let date = monday
-                .checked_add(jiff::Span::new().days(c.weekday() as i64 - 1))
+                .checked_add(jiff::Span::new().days(weekday as i64 - 1))
                 .map_err(|_| Error::Malformed("course date"))?;
-            let (a, b) = c.time_range(true).ok_or(Error::Malformed("course slot"))?;
             let ts = |minute: u16| -> Result<String> {
                 let z = date
                     .at((minute / 60) as i8, (minute % 60) as i8, 0, 0)
@@ -148,7 +233,7 @@ pub fn ics(
             };
             lines.extend([
                 "BEGIN:VEVENT".into(),
-                format!("UID:c{i}-{}-{}@campus.bjtu", w.term, w.week),
+                format!("UID:c-{uid_hash:016x}-{}-{}@campus.bjtu", w.term, w.week),
                 format!("DTSTAMP:{stamp}"),
                 format!("DTSTART:{}", ts(a)?),
                 format!("DTEND:{}", ts(b)?),
@@ -159,16 +244,17 @@ pub fn ics(
             ]);
         }
     }
-    for (i, e) in exams.iter().enumerate() {
+    for e in exams {
         if let Some(start) = e.starts_at {
             let ts = |t| {
                 jiff::Timestamp::from_second(t)
                     .map(|v| v.strftime("%Y%m%dT%H%M%SZ").to_string())
                     .map_err(|_| Error::Malformed("exam timestamp"))
             };
+            let uid_hash = stable_uid_hash(&[&e.course_name, &e.exam_type]);
             lines.extend([
                 "BEGIN:VEVENT".into(),
-                format!("UID:exam{i}-{start}@campus.bjtu"),
+                format!("UID:exam-{uid_hash:016x}-{start}@campus.bjtu"),
                 format!("DTSTAMP:{stamp}"),
                 format!("DTSTART:{}", ts(start)?),
                 format!("DTEND:{}", ts(e.ends_at.unwrap_or(start + 7200))?),

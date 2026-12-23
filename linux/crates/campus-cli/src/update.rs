@@ -62,7 +62,7 @@ pub(crate) fn run(
             "检查或拉取更新需要联网，请移除 --offline 后重试".into(),
         ));
     }
-    if !args.json && !args.quiet {
+    if !args.is_json() && !args.quiet {
         eprintln!("正在检查 GitHub 最新版本（当前 {CURRENT_VERSION}）…");
     }
     let latest = runtime()?.block_on(campus_net::update::check_latest(CURRENT_VERSION))?;
@@ -100,12 +100,19 @@ pub(crate) fn run(
         return Ok(0);
     }
 
-    let payload = apply_release_update(db, paths, &release, yes, args.json)?;
+    let payload = apply_release_update(db, paths, &release, yes, args.is_json())?;
     emit(args, "update", None, payload)?;
     Ok(0)
 }
 
-pub(crate) fn interactive_tui_update(db: &Database, paths: &Paths) -> Result<Option<String>> {
+pub(crate) enum TuiUpdateOutcome {
+    UpToDate,
+    Cancelled,
+    Updated(String),
+    Staged(String),
+}
+
+pub(crate) fn interactive_tui_update(db: &Database, paths: &Paths) -> Result<TuiUpdateOutcome> {
     use std::io::Write;
     eprintln!("正在检查 GitHub 最新版本（当前 {CURRENT_VERSION}）…");
     let latest = runtime()?.block_on(campus_net::update::check_latest(CURRENT_VERSION))?;
@@ -114,12 +121,13 @@ pub(crate) fn interactive_tui_update(db: &Database, paths: &Paths) -> Result<Opt
     let Some(release) = latest else {
         eprintln!("当前已是最新版本 campus {CURRENT_VERSION}。");
         wait_enter();
-        return Ok(None);
+        return Ok(TuiUpdateOutcome::UpToDate);
     };
 
     match apply_release_update(db, paths, &release, false, false) {
         Ok(result) => {
-            if result["updated"] == true {
+            let updated = result["updated"] == true;
+            if updated {
                 eprintln!(
                     "更新完成！请退出并重新启动 campus 以运行新版本 {}。",
                     release.tag
@@ -131,9 +139,13 @@ pub(crate) fn interactive_tui_update(db: &Database, paths: &Paths) -> Result<Opt
             let _ = std::io::stderr().flush();
             let mut pause = String::new();
             let _ = std::io::stdin().read_line(&mut pause);
-            Ok(Some(release.tag))
+            Ok(if updated {
+                TuiUpdateOutcome::Updated(release.tag)
+            } else {
+                TuiUpdateOutcome::Staged(release.tag)
+            })
         }
-        Err(Error::Rejected("update cancelled")) => Ok(Some(String::new())),
+        Err(Error::Rejected("update cancelled")) => Ok(TuiUpdateOutcome::Cancelled),
         Err(err) => Err(err),
     }
 }
@@ -235,6 +247,15 @@ fn apply_release_update(
         format!("sudo apt install {}", dest.display())
     } else if asset.name.ends_with(".rpm") {
         format!("sudo dnf install {}", dest.display())
+    } else if asset.name.ends_with(".zip") {
+        let bin_out = stage_dir.join("campus.exe");
+        let extracted = campus_net::update::extract_zip_binary(&bytes, "campus.exe")?;
+        std::fs::write(&bin_out, &extracted).map_err(storage)?;
+        format!(
+            "Copy-Item -Force '{}' '{}'",
+            bin_out.display().to_string().replace('\'', "''"),
+            exe.display().to_string().replace('\'', "''")
+        )
     } else {
         let bin_out = stage_dir.join("campus");
         let extracted = campus_net::update::extract_tar_gz_binary(&bytes, "campus")?;

@@ -157,7 +157,11 @@ impl SchoolTransport {
             0
         };
         let mut file = private_open(&part, offset > 0)?;
-        let mut etag = previous.and_then(|v| v["etag"].as_str().map(String::from));
+        let mut etag = if offset > 0 {
+            previous.and_then(|v| v["etag"].as_str().map(String::from))
+        } else {
+            None
+        };
         loop {
             let end = offset + 4 * 1024 * 1024 - 1;
             let mut req = self
@@ -169,10 +173,22 @@ impl SchoolTransport {
                 req = req.header(reqwest::header::IF_RANGE, tag);
             }
             let mut response = req.send().await.map_err(|_| Error::Network)?;
-            // Without a validator a multi-range transfer cannot safely join versions.
+            // Without a validator a multi-range transfer cannot safely join versions,
+            // unless this single 206 already delivers the entire resource.
+            let single_complete_chunk = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("bytes 0-"))
+                .and_then(|s| s.split_once('/'))
+                .and_then(|(last, total)| {
+                    Some((last.parse::<u64>().ok()?, total.parse::<u64>().ok()?))
+                })
+                .is_some_and(|(last, total)| total > 0 && last + 1 == total);
             if offset == 0
                 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT
                 && response.headers().get(reqwest::header::ETAG).is_none()
+                && !single_complete_chunk
             {
                 response = self
                     .media_client()
@@ -258,8 +274,7 @@ impl SchoolTransport {
             }
         }
         drop(file);
-        std::fs::hard_link(&part, path).map_err(io)?;
-        std::fs::remove_file(part).map_err(io)?;
+        finalize_no_clobber(&part, path)?;
         let _ = std::fs::remove_file(meta);
         Ok(offset)
     }
@@ -312,6 +327,9 @@ impl SchoolTransport {
     pub async fn record(&self, url: Url, path: &Path, remux: bool) -> Result<usize> {
         if !self.media_allowed(&url) {
             return Err(Error::SecureChannel);
+        }
+        if path.exists() {
+            return Err(Error::Rejected("output file already exists"));
         }
         let list = self.vod_playlist(url).await?;
         let dir = suffix(path, ".segments");
@@ -370,7 +388,11 @@ impl SchoolTransport {
                 if p.exists() {
                     return Ok(());
                 }
-                self.download(u.clone(), &p).await.map(|_| ())
+                match self.download(u.clone(), &p).await {
+                    Ok(_) => Ok(()),
+                    Err(Error::Network) => self.download(u.clone(), &p).await.map(|_| ()),
+                    Err(e) => Err(e),
+                }
             }
         }))
         .buffer_unordered(4)
@@ -379,30 +401,64 @@ impl SchoolTransport {
         for r in results {
             r?;
         }
+        let seg_count = list.segments.len();
         let joined = suffix(path, ".campus-join");
-        let mut target = private_open(&joined, false)?;
-        for i in 0..list.segments.len() {
-            let mut f = private_open(&dir.join(format!("{i:08}.ts")), true)?;
-            std::io::copy(&mut f, &mut target).map_err(io)?;
-        }
-        target.sync_all().map_err(io)?;
-        drop(target);
-        std::fs::hard_link(&joined, path).map_err(io)?;
-        std::fs::remove_file(joined).map_err(io)?;
-        if remux {
-            let mp4 = path.with_extension("mp4");
-            let status = std::process::Command::new("ffmpeg")
-                .args(["-nostdin", "-n", "-i"])
-                .arg(path)
-                .args(["-c", "copy"])
-                .arg(&mp4)
-                .status()
-                .map_err(io)?;
-            if !status.success() {
-                return Err(io("ffmpeg remux failed; TS output was retained"));
+        let path_owned = path.to_path_buf();
+        let dir_owned = dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut target = private_open(&joined, false)?;
+            for i in 0..seg_count {
+                let mut f = private_open(&dir_owned.join(format!("{i:08}.ts")), true)?;
+                std::io::copy(&mut f, &mut target).map_err(io)?;
             }
+            target.sync_all().map_err(io)?;
+            drop(target);
+            finalize_no_clobber(&joined, &path_owned)?;
+            let _ = std::fs::remove_dir_all(&dir_owned);
+            if remux {
+                let mp4 = path_owned.with_extension("mp4");
+                let status = std::process::Command::new("ffmpeg")
+                    .args(["-nostdin", "-n", "-i"])
+                    .arg(&path_owned)
+                    .args(["-c", "copy"])
+                    .arg(&mp4)
+                    .status()
+                    .map_err(io)?;
+                if !status.success() {
+                    return Err(io("ffmpeg remux failed; TS output was retained"));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Network)??;
+        Ok(seg_count)
+    }
+}
+
+fn finalize_no_clobber(src: &Path, dst: &Path) -> Result<()> {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            std::fs::remove_file(src).map_err(io)?;
+            Ok(())
         }
-        Ok(list.segments.len())
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(io(e)),
+        Err(_) => {
+            let mut input = private_open(src, true)?;
+            let mut out_opts = std::fs::OpenOptions::new();
+            out_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                out_opts.mode(0o600);
+            }
+            let mut output = out_opts.open(dst).map_err(io)?;
+            std::io::copy(&mut input, &mut output).map_err(io)?;
+            output.sync_all().map_err(io)?;
+            drop(input);
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
     }
 }
 #[cfg(test)]

@@ -2,6 +2,17 @@
 
 日期：2026-11-22。分支：`main`，已将上游 Kotlin Multiplatform 源码归档至只读 Git 标签 `archive/kmp-upstream`，主线专精 Rust 跨平台 CLI/TUI（`1.0.0` 首个正式版）。
 
+## 1.1.0 空闲琴房查询、默认直连代理、全仓交互与并发优化及教务适配
+
+- **新增学生活动中心空闲琴房查询**：新增 `campus rooms piano [--date YYYY-MM-DD] [--at 8..21|now] [--free] [--all]` 及 TUI「教室」页 `p` 键切换琴房时段表、`a` 键切换全部场地（免登录，统一 `rooms_piano:{date}` 缓存键，切换视图无需重复请求）。
+- **校内服务默认直连绕过系统代理**：新增配置项 `network.proxy = direct | system`（默认 `direct`），避免挂本机 VPN/代理时校内 MIS / 教务 / 智慧教学 / 琴房等接口被代理拦截，需要走系统代理时可通过 `campus config set network.proxy system` 切换。
+- **适配学校近期接口变化**：
+  - 智慧教学旧链路白名单新增 `/ve/s.shtml` 与本科生院 `bksycenter.bjtu.edu.cn/casAuth.ashx` 跳转，修复作业与课件同步被 `SecureChannel` 拦截的问题；
+  - 课表同步兼容选课窗口关闭态（`absent_list` 缺表降级、`courseselecttask/schedule` 返回「选课课表已关闭」时保留本学期主课表 `stuschedule`），同时保持对异常 HTML 的严格报错。
+- **用户习惯统一与安全修复**：`campus auth login` 默认记住密码（与 `phyvlab login` / TUI 一致，支持 `--no-remember`）；`phyvlab` 附件下载统一默认保存至系统「下载」文件夹；TUI 主界面 `Esc` 改为依次清空筛选/退出子视图而不误退；修复 `auth login` 首次同步 `SyncLock` 死锁、传输路径 Cookie 落盘、单条刷新不误推全量 `last_success_at`、`homework submit --json` 强制 `--yes` 确认、`phyvlab finalize` 无声明仍确认、Windows 无写权限 `.zip` 自更新命令以及配置项入库校验。
+- **全链路性能与并发优化**：`campus-sync` 并发同步校内与物理在线并复用单次 `Vault`、复用已缓存邮件/物理在线详情；课件与物理在线多课程并发拉取；`campus-core` 缓存 CSS `Selector` / `Regex`；`campus-db` 启用 `IMMEDIATE` 事务、`prepare_cached`、无变更短路与 `change_event` 索引；TUI 空闲阻塞 `event::read()`、忽略按键抬起事件、提交后详情刷新转后台并保留选中与弹窗状态。
+- **验证**：98 项工作区测试 + 7 项 `sqlcipher` 测试 + `--no-default-features` + Clippy（`-D warnings`）+ 格式检查全部通过；本机实测 `courses` / `courseware` / `homework` / `rooms piano` 均成功，静态 release 体积 `9.18 MiB`（`< 10 MiB`）。
+
 ## 1.0.2 Windows 纯 Rust 自更新解压修复
 
 - **修复 Windows 自更新必现报错**：定位到旧版 `std::fs::canonicalize` 返回 `\\?\` 逐字路径导致 Windows PowerShell 5.1 `Expand-Archive`（`Microsoft.PowerShell.Archive.psm1`）报错「参数“drive”的值为空」；现已在 [campus-net/src/update.rs](../crates/campus-net/src/update.rs) 中复用 `flate2` 实现纯 Rust 内存 ZIP 解压与 CRC-32 校验（`extract_zip_binary`，零新增依赖），并在 [campus-cli/src/update.rs](../crates/campus-cli/src/update.rs) 增加 `normalize_exe_path` 剥除 `\\?\X:\` 前缀。

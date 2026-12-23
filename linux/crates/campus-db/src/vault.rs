@@ -184,23 +184,40 @@ impl Vault {
 }
 
 fn load_or_create<const N: usize>(path: &std::path::Path) -> Result<(Zeroizing<[u8; N]>, bool)> {
-    match paths::private_options().create_new(true).open(path) {
-        Ok(mut f) => {
-            let bytes = Zeroizing::new(random::<N>()?);
+    if !path.exists() {
+        let bytes = Zeroizing::new(random::<N>()?);
+        let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), bytes[0]));
+        {
+            let mut f = paths::private_options()
+                .create_new(true)
+                .open(&tmp)
+                .map_err(storage)?;
             f.write_all(&*bytes).map_err(storage)?;
             f.sync_all().map_err(storage)?;
-            Ok((bytes, true))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let mut f = paths::private_file(path)?;
-            let mut bytes = Zeroizing::new([0; N]);
-            f.read_exact(&mut *bytes)
-                .map_err(|_| storage("vault file incomplete or busy"))?;
-            if f.metadata().map_err(storage)?.len() != N as u64 {
-                return Err(storage("invalid vault file length"));
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok((bytes, true));
             }
-            Ok((bytes, false))
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(_) => match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok((bytes, true)),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(storage(err));
+                }
+            },
         }
-        Err(e) => Err(storage(e)),
     }
+    let mut f = paths::private_file(path)?;
+    let mut bytes = Zeroizing::new([0; N]);
+    f.read_exact(&mut *bytes)
+        .map_err(|_| storage("vault file incomplete or busy"))?;
+    if f.metadata().map_err(storage)?.len() != N as u64 {
+        return Err(storage("invalid vault file length"));
+    }
+    Ok((bytes, false))
 }

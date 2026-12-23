@@ -95,11 +95,10 @@ impl Fetcher<'_> {
     ) -> Result<Vec<Value>> {
         match dataset {
             "courses" => {
-                let teachers = parse::teachers(
-                    &self
-                        .aa("course_selection/courseselectabsent/absent_list/")
-                        .await?,
-                )?;
+                let absent_html = self
+                    .aa("course_selection/courseselectabsent/absent_list/")
+                    .await?;
+                let teachers = parse::teachers(&absent_html).unwrap_or_default();
                 let mut rows = parse::courses(
                     &self
                         .aa("course_selection/courseselect/stuschedule/")
@@ -107,13 +106,15 @@ impl Fetcher<'_> {
                     false,
                     &teachers,
                 )?;
-                rows.extend(parse::courses(
-                    &self
-                        .aa("course_selection/courseselecttask/schedule/")
-                        .await?,
-                    true,
-                    &teachers,
-                )?);
+                let selection_html = self
+                    .aa("course_selection/courseselecttask/schedule/")
+                    .await?;
+                match parse::courses(&selection_html, true, &teachers) {
+                    Ok(extra) => rows.extend(extra),
+                    Err(Error::Malformed(_))
+                        if parse::is_closed_selection_schedule(&selection_html) => {}
+                    Err(err) => return Err(err),
+                }
                 values(campus_core::normalize_schedule(rows))
             }
             "grades" => {
@@ -197,6 +198,10 @@ impl Fetcher<'_> {
                 let r = self.transport.get(url).await?;
                 values(parse::rooms(&r.data(&self.transport.endpoints.aa)?)?)
             }
+            "rooms_piano" => {
+                let date = options.get("date").map(String::as_str).unwrap_or("");
+                values(self.piano_rooms(date, date, true).await?)
+            }
             "homework" | "courseware" => self.smart_dataset(dataset).await,
             "mail" => self.mail_dataset().await,
             _ => Err(Error::Usage(format!("unknown dataset: {dataset}"))),
@@ -215,6 +220,37 @@ impl Fetcher<'_> {
             return Err(Error::Network);
         }
         parse::live_rooms(&r.text())
+    }
+    pub async fn piano_rooms(
+        &self,
+        start_date: &str,
+        end_date: &str,
+        include_all_rooms: bool,
+    ) -> Result<Vec<campus_core::PianoRoom>> {
+        let base = &self.transport.endpoints.xshdzx;
+        let meta_url = base
+            .join("hdzx_v4/data/getdata?page=order&type=")
+            .map_err(|_| Error::Malformed("xshdzx metadata path"))?;
+        let mut tables_url = base
+            .join("hdzx_v4/order/getroomtables")
+            .map_err(|_| Error::Malformed("xshdzx roomtables path"))?;
+        tables_url
+            .query_pairs_mut()
+            .append_pair("start_date", start_date)
+            .append_pair("end_date", end_date);
+        let (meta_reply, tables_reply) = tokio::try_join!(
+            self.transport.public(meta_url),
+            self.transport.public(tables_url),
+        )?;
+        if meta_reply.status != 200 || tables_reply.status != 200 {
+            return Err(Error::Network);
+        }
+        if !crate::transport::same_origin(&meta_reply.url, base)
+            || !crate::transport::same_origin(&tables_reply.url, base)
+        {
+            return Err(Error::SecureChannel);
+        }
+        parse::piano_rooms(&meta_reply.text(), &tables_reply.text(), include_all_rooms)
     }
     pub async fn smart_handshake(&self) -> Result<()> {
         let ep = &self.transport.endpoints;
@@ -385,7 +421,7 @@ impl Fetcher<'_> {
             self.smart_session_on(self.transport, courseware).await
         };
         match secure.await {
-            Err(error) if allow_legacy && !matches!(error, Error::SessionExpired) => {
+            Err(Error::SmartLegacyHttp | Error::SecureChannel) if allow_legacy => {
                 let transport = self.transport.new_legacy(scope)?;
                 crate::legacy_homework::handshake(&transport).await?;
                 let transport = fallback.insert(transport);
@@ -396,49 +432,62 @@ impl Fetcher<'_> {
     }
     async fn smart_dataset(&self, dataset: &str) -> Result<Vec<Value>> {
         if dataset == "courseware" {
+            use futures_util::{StreamExt, stream};
             let mut fallback = None;
             let context = self.courseware_context(&mut fallback).await?;
-            let mut out = Vec::new();
-            for course in &context.courses {
-                let mut nodes = context.walk(course).await?;
-                if context.fetcher.transport.legacy_courseware() {
-                    for node in &mut nodes {
-                        if let Some(fields) = node.as_object_mut() {
-                            fields.retain(|key, _| {
-                                matches!(
-                                    key.as_str(),
-                                    "id" | "bag_name"
-                                        | "resId"
-                                        | "rpId"
-                                        | "rpName"
-                                        | "extName"
-                                        | "rpSize"
-                                        | "stu_download"
-                                        | "parent"
-                                        | "kind"
-                                        | "depth"
-                                )
-                            });
+            let is_legacy = context.fetcher.transport.legacy_courseware();
+            let fetched = stream::iter(context.courses.iter().enumerate().map(|(idx, course)| {
+                let context = &context;
+                async move {
+                    let mut nodes = context.walk(course).await?;
+                    if is_legacy {
+                        for node in &mut nodes {
+                            if let Some(fields) = node.as_object_mut() {
+                                fields.retain(|key, _| {
+                                    matches!(
+                                        key.as_str(),
+                                        "id" | "bag_name"
+                                            | "resId"
+                                            | "rpId"
+                                            | "rpName"
+                                            | "extName"
+                                            | "rpSize"
+                                            | "stu_download"
+                                            | "parent"
+                                            | "kind"
+                                            | "depth"
+                                    )
+                                });
+                            }
                         }
+                        let course_name = course
+                            .get("course_name")
+                            .or_else(|| course.get("courseName"))
+                            .unwrap_or(&course["name"]);
+                        Ok::<_, Error>((
+                            idx,
+                            serde_json::json!({"id":course["id"],"course_name":course_name,"nodes":nodes}),
+                        ))
+                    } else {
+                        let mut row = course.clone();
+                        row["nodes"] = serde_json::json!(nodes);
+                        Ok((idx, row))
                     }
-                    let course_name = course
-                        .get("course_name")
-                        .or_else(|| course.get("courseName"))
-                        .unwrap_or(&course["name"]);
-                    out.push(serde_json::json!({"id":course["id"],"course_name":course_name,"nodes":nodes}));
-                } else {
-                    let mut row = course.clone();
-                    row["nodes"] = serde_json::json!(nodes);
-                    out.push(row);
                 }
+            }))
+            .buffer_unordered(5)
+            .collect::<Vec<_>>()
+            .await;
+            let mut indexed = Vec::with_capacity(fetched.len());
+            for item in fetched {
+                indexed.push(item?);
             }
-            return Ok(out);
+            indexed.sort_by_key(|(idx, _)| *idx);
+            return Ok(indexed.into_iter().map(|(_, row)| row).collect());
         }
         let context = match self.smart_context().await {
-            Err(e)
-                if dataset == "homework"
-                    && self.transport.endpoints.legacy_homework
-                    && !matches!(e, Error::SessionExpired) =>
+            Err(Error::SmartLegacyHttp)
+                if dataset == "homework" && self.transport.endpoints.legacy_homework =>
             {
                 let transport = self
                     .transport
@@ -532,6 +581,14 @@ impl Fetcher<'_> {
     }
 
     pub async fn mail_dataset(&self) -> Result<Vec<Value>> {
+        self.mail_dataset_with_cache(&std::collections::HashMap::new())
+            .await
+    }
+
+    pub async fn mail_dataset_with_cache(
+        &self,
+        cached: &std::collections::HashMap<String, Value>,
+    ) -> Result<Vec<Value>> {
         use futures_util::{StreamExt, stream};
 
         let client = crate::mail::MailClient {
@@ -539,9 +596,20 @@ impl Fetcher<'_> {
         };
         let sid = client.ensure_session().await?;
         let summaries = client.list_inbox(&sid, 40).await?;
-        let details = stream::iter(summaries.iter().take(15).map(|summary| {
+        let need_fetch: Vec<&str> = summaries
+            .iter()
+            .take(15)
+            .filter(|summary| {
+                cached
+                    .get(&summary.id)
+                    .and_then(|row| row.get("body_text"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.is_empty())
+            })
+            .map(|summary| summary.id.as_str())
+            .collect();
+        let details = stream::iter(need_fetch.into_iter().map(|id| {
             let sid = sid.as_str();
-            let id = summary.id.as_str();
             async move { (id.to_owned(), client.read_message(sid, id).await) }
         }))
         .buffer_unordered(4)
@@ -572,6 +640,14 @@ impl Fetcher<'_> {
                     obj.insert("cc".into(), serde_json::json!(detail.cc));
                     obj.insert("body_text".into(), serde_json::json!(detail.body_text));
                     obj.insert("attachments".into(), serde_json::json!(detail.attachments));
+                } else if let Some(prev) = cached.get(&summary.id)
+                    && let Some(obj) = row.as_object_mut()
+                {
+                    for field in ["from", "to", "cc", "body_text", "attachments"] {
+                        if let Some(val) = prev.get(field) {
+                            obj.insert(field.into(), val.clone());
+                        }
+                    }
                 }
                 Ok(row)
             })

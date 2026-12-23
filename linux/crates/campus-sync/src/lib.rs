@@ -19,6 +19,7 @@ pub fn endpoints(config: &Config) -> Result<Endpoints> {
     let mut e = Endpoints::default();
     e.legacy_homework = config.get("homework.legacy_http").as_deref() != Some("off");
     e.legacy_courseware = config.get("courseware.legacy_http").as_deref() != Some("off");
+    e.bypass_proxy = config.get("network.proxy").as_deref() != Some("system");
     for key in [
         "mis",
         "sso",
@@ -28,6 +29,7 @@ pub fn endpoints(config: &Config) -> Result<Endpoints> {
         "headcount",
         "phyvlab",
         "mail",
+        "xshdzx",
     ] {
         if let Some(v) = config.get(&format!("endpoints.{key}")) {
             e.configure(key, &v)?;
@@ -153,52 +155,132 @@ pub async fn sync(
     now: i64,
 ) -> Result<Vec<Value>> {
     let _lock = SyncLock::acquire(paths)?;
-    let private = datasets.iter().any(|s| s != "calendar");
+    let private = datasets
+        .iter()
+        .any(|s| !matches!(s.as_str(), "calendar" | "rooms_piano"));
     let account = if private {
         Some(db.account(user.ok_or(Error::SessionExpired)?)?)
     } else {
         None
     };
+    let mut secret: Option<Vault> = None;
     let mut reports = Vec::new();
     let other_datasets: Vec<String> = datasets
         .iter()
         .filter(|s| s.as_str() != "phyvlab")
         .cloned()
         .collect();
-    if !other_datasets.is_empty() {
-        let (transport, mut secret) = load_transport(db, paths, config, account)?;
-        let source = NetworkSource {
-            fetcher: Fetcher {
-                transport: &transport,
-            },
-            db,
-            paths,
-            config,
-            user: user.unwrap_or(""),
-            now,
+    let want_phyvlab = datasets.iter().any(|s| s == "phyvlab");
+
+    let other_prep = if !other_datasets.is_empty() {
+        let stored = account
+            .map(|id| db.session(id, "school"))
+            .transpose()?
+            .flatten();
+        let bytes = if let Some((c, n)) = stored {
+            let v = secret.get_or_insert(vault(paths, config)?);
+            Some(v.open_secret(&format!("session:{}:school", account.unwrap()), &c, &n)?)
+        } else {
+            None
         };
-        let results = run_batch(&source, &other_datasets, options).await;
-        if results.iter().any(|(d, r)| d == "courses" && r.is_ok())
-            && let Ok(week) = (Fetcher {
-                transport: &transport,
-            })
-            .current_week()
-            .await
+        let transport =
+            SchoolTransport::new(endpoints(config)?, bytes.as_deref().map(Vec::as_slice))?;
+        let cached_mail: std::collections::HashMap<String, Value> = if let Some(id) = account
+            && other_datasets.iter().any(|d| d == "mail")
         {
-            db.set_pref(
-                &format!("courses:{}", account.unwrap_or(0)),
-                "current_week",
-                Some(&week.to_string()),
-            )?;
+            db.rows(id, "mail")?
+                .into_iter()
+                .filter_map(|row| {
+                    let mid = row["id"].as_str()?.to_owned();
+                    Some((mid, row))
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let saved_password = if let Some(u) = user {
+            if let Some(v) = secret.as_ref() {
+                v.password(db, u).ok().flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some((transport, cached_mail, saved_password))
+    } else {
+        None
+    };
+
+    let phyvlab_prep = if want_phyvlab {
+        let id = account.ok_or(Error::SessionExpired)?;
+        let u = user.ok_or(Error::SessionExpired)?;
+        let stored = db.session(id, "phyvlab")?;
+        let bytes = if let Some((c, n)) = stored {
+            let v = secret.get_or_insert(vault(paths, config)?);
+            Some(v.open_secret(&format!("session:{id}:phyvlab"), &c, &n)?)
+        } else {
+            None
+        };
+        let transport =
+            SchoolTransport::new(endpoints(config)?, bytes.as_deref().map(Vec::as_slice))?;
+        let v = secret.get_or_insert(vault(paths, config)?);
+        let creds = load_phyvlab_credentials(db, v, u)?;
+        let cached_details: std::collections::HashMap<
+            i64,
+            campus_core::phyvlab::PhyVlabAssignmentDetail,
+        > = db
+            .rows(id, "phyvlab")?
+            .into_iter()
+            .filter_map(|row| {
+                let act: campus_core::phyvlab::PhyVlabActivity =
+                    serde_json::from_value(row).ok()?;
+                Some((act.id, act.detail?))
+            })
+            .collect();
+        Some((id, transport, creds, cached_details))
+    } else {
+        None
+    };
+
+    let other_fut = async {
+        let (transport, cached_mail, saved_password) = other_prep.as_ref()?;
+        let source = NetworkSource {
+            fetcher: Fetcher { transport },
+            user: user.unwrap_or(""),
+            saved_password: saved_password.as_deref().map(String::as_str),
+            cached_mail,
+        };
+        Some(run_batch(&source, &other_datasets, options).await)
+    };
+
+    let phyvlab_fut = async {
+        let (_, transport, creds, cached_details) = phyvlab_prep.as_ref()?;
+        Some(fetch_phyvlab_network(transport, creds.as_ref(), cached_details).await)
+    };
+
+    let (other_out, phyvlab_out) = tokio::join!(other_fut, phyvlab_fut);
+
+    if let (Some((results, recovered_profile)), Some((transport, _, _))) = (other_out, other_prep) {
+        if let Some(profile) = recovered_profile {
+            let _ = db.save_account(&profile, now);
         }
+        let mut synced_calendar_weeks: Option<Vec<campus_core::AcademicWeek>> = None;
+        let courses_ok = results.iter().any(|(d, r)| d == "courses" && r.is_ok());
         for (d, result) in results {
-            let id = if d == "calendar" {
+            let id = if matches!(d.as_str(), "calendar" | "rooms_piano") {
                 0
             } else {
                 account.unwrap_or(0)
             };
             match result {
                 Ok(rows) => {
+                    if d == "calendar" {
+                        synced_calendar_weeks = rows
+                            .iter()
+                            .map(|r| serde_json::from_value(r.clone()).ok())
+                            .collect();
+                    }
                     let key = cache_key(&d, options);
                     let changes = db.save(id, &key, &rows, now)?;
                     reports.push(
@@ -212,18 +294,47 @@ pub async fn sync(
                 }
             }
         }
-        if let Some(id) = account {
-            if secret.is_none() {
-                secret = Some(vault(paths, config)?);
+        if courses_ok {
+            let cal_weeks = synced_calendar_weeks.or_else(|| {
+                db.rows(0, "calendar").ok().and_then(|rows| {
+                    rows.into_iter()
+                        .map(|r| serde_json::from_value(r).ok())
+                        .collect()
+                })
+            });
+            let week = cal_weeks
+                .as_deref()
+                .and_then(|w| campus_core::calendar::current_week(w, now))
+                .map(|(_, w)| w);
+            let week = match week {
+                Some(w) => Some(w),
+                None => (Fetcher {
+                    transport: &transport,
+                })
+                .current_week()
+                .await
+                .ok(),
+            };
+            if let Some(week) = week {
+                db.set_pref(
+                    &format!("courses:{}", account.unwrap_or(0)),
+                    "current_week",
+                    Some(&week.to_string()),
+                )?;
             }
-            save_transport(db, &transport, secret.as_ref().unwrap(), id, now)?;
+        }
+        if let Some(id) = account {
+            let v = secret.get_or_insert(vault(paths, config)?);
+            save_transport(db, &transport, v, id, now)?;
         }
     }
-    if datasets.iter().any(|s| s == "phyvlab") {
-        let id = account.ok_or(Error::SessionExpired)?;
-        let u = user.ok_or(Error::SessionExpired)?;
-        reports.push(sync_phyvlab(db, paths, config, u, id, now).await?);
+
+    if let (Some(outcome), Some((id, transport, _, _))) = (phyvlab_out, phyvlab_prep) {
+        let v = secret.get_or_insert(vault(paths, config)?);
+        save_transport_jar(db, &transport, v, id, "phyvlab", now)?;
+        reports.push(persist_phyvlab_outcome(db, id, now, outcome)?);
     }
+
     reports.sort_by_key(|v| v["dataset"].as_str().unwrap_or("").to_owned());
     Ok(reports)
 }
@@ -240,113 +351,99 @@ fn classify_sync_error(e: &Error) -> (&'static str, &'static str) {
     }
 }
 
-async fn sync_phyvlab(
-    db: &mut Database,
-    paths: &Paths,
-    config: &Config,
-    user: &str,
-    account: i64,
-    now: i64,
-) -> Result<Value> {
-    let (transport, mut secret) = load_transport_jar(db, paths, config, Some(account), "phyvlab")?;
-    let creds = match secret.as_ref() {
-        Some(v) => load_phyvlab_credentials(db, v, user).ok().flatten(),
-        None => vault(paths, config).ok().and_then(|v| {
-            let res = load_phyvlab_credentials(db, &v, user).ok().flatten();
-            secret = Some(v);
-            res
-        }),
-    };
-    let client = PhyVlabClient {
-        transport: &transport,
-    };
-    let creds_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-    let outcome = match client.establish_session(creds_ref).await {
-        Ok(outcome) => outcome,
+enum PhyVlabNetResult {
+    Success(Vec<Value>, Vec<Value>),
+    Failure(&'static str, &'static str),
+}
+
+async fn fetch_phyvlab_network(
+    transport: &SchoolTransport,
+    creds: Option<&(String, zeroize::Zeroizing<String>)>,
+    cached_details: &std::collections::HashMap<i64, campus_core::phyvlab::PhyVlabAssignmentDetail>,
+) -> PhyVlabNetResult {
+    let client = PhyVlabClient { transport };
+    let creds_ref = creds.map(|(u, p)| (u.as_str(), p.as_str()));
+    let (outcome, courses_html) = match client.establish_session_with_courses(creds_ref).await {
+        Ok(res) => res,
         Err(e) => {
             if std::env::var_os("CAMPUS_PHYVLAB_DEBUG").is_some() {
                 eprintln!("[phyvlab-debug] establish_session err={e:?}");
             }
             let (status, reason) = classify_sync_error(&e);
-            db.failure(account, "phyvlab", status, reason, now)?;
-            return Ok(json!({"dataset":"phyvlab","status":status,"reason":reason}));
+            return PhyVlabNetResult::Failure(status, reason);
         }
     };
     match outcome {
         SessionOutcome::Ready => {
-            let res = client.fetch_all(true).await;
-            if let Some(v) = secret.as_ref() {
-                let _ = save_transport_jar(db, &transport, v, account, "phyvlab", now);
-            } else if let Ok(v) = vault(paths, config) {
-                let _ = save_transport_jar(db, &transport, &v, account, "phyvlab", now);
-            }
-            match res {
-                Ok((courses, activities)) => {
-                    let course_rows: Vec<Value> = courses
+            match client
+                .fetch_all_with_courses_html(true, courses_html.as_deref())
+                .await
+            {
+                Ok((courses, mut activities)) => {
+                    for act in &mut activities {
+                        if act.detail.is_none()
+                            && let Some(prev) = cached_details.get(&act.id)
+                        {
+                            act.detail = Some(prev.clone());
+                        }
+                    }
+                    let Ok(course_rows) = courses
                         .into_iter()
-                        .map(|c| {
-                            serde_json::to_value(c)
-                                .map_err(|_| Error::Malformed("model serialization"))
-                        })
-                        .collect::<Result<_>>()?;
-                    let activity_rows: Vec<Value> = activities
+                        .map(serde_json::to_value)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                    else {
+                        return PhyVlabNetResult::Failure("failed", "malformed_response");
+                    };
+                    let Ok(activity_rows) = activities
                         .into_iter()
-                        .map(|a| {
-                            serde_json::to_value(a)
-                                .map_err(|_| Error::Malformed("model serialization"))
-                        })
-                        .collect::<Result<_>>()?;
-                    db.save(account, "phyvlab_courses", &course_rows, now)?;
-                    let changes = db.save(account, "phyvlab", &activity_rows, now)?;
-                    Ok(
-                        json!({"dataset":"phyvlab","status":"success","count":activity_rows.len(),"changes":changes}),
-                    )
+                        .map(serde_json::to_value)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                    else {
+                        return PhyVlabNetResult::Failure("failed", "malformed_response");
+                    };
+                    PhyVlabNetResult::Success(course_rows, activity_rows)
                 }
                 Err(e) => {
                     if std::env::var_os("CAMPUS_PHYVLAB_DEBUG").is_some() {
                         eprintln!("[phyvlab-debug] fetch_all err={e:?}");
                     }
                     let (status, reason) = classify_sync_error(&e);
-                    db.failure(account, "phyvlab", status, reason, now)?;
-                    Ok(json!({"dataset":"phyvlab","status":status,"reason":reason}))
+                    PhyVlabNetResult::Failure(status, reason)
                 }
             }
         }
         SessionOutcome::AccountRequired => {
-            db.failure(
-                account,
-                "phyvlab",
-                "needs_user_action",
-                "account_required",
-                now,
-            )?;
-            Ok(
-                json!({"dataset":"phyvlab","status":"needs_user_action","reason":"account_required"}),
-            )
+            PhyVlabNetResult::Failure("needs_user_action", "account_required")
         }
         SessionOutcome::CaptchaRequired { .. } | SessionOutcome::CaptchaRejected => {
-            db.failure(
-                account,
-                "phyvlab",
-                "needs_user_action",
-                "captcha_required",
-                now,
-            )?;
-            Ok(
-                json!({"dataset":"phyvlab","status":"needs_user_action","reason":"captcha_required"}),
-            )
+            PhyVlabNetResult::Failure("needs_user_action", "captcha_required")
         }
         SessionOutcome::CredentialsRejected => {
-            db.failure(
-                account,
-                "phyvlab",
-                "needs_user_action",
-                "credentials_rejected",
-                now,
-            )?;
-            Ok(
-                json!({"dataset":"phyvlab","status":"needs_user_action","reason":"credentials_rejected"}),
-            )
+            PhyVlabNetResult::Failure("needs_user_action", "credentials_rejected")
+        }
+    }
+}
+
+fn persist_phyvlab_outcome(
+    db: &mut Database,
+    account: i64,
+    now: i64,
+    outcome: PhyVlabNetResult,
+) -> Result<Value> {
+    match outcome {
+        PhyVlabNetResult::Success(course_rows, activity_rows) => {
+            db.save(account, "phyvlab_courses", &course_rows, now)?;
+            let changes = db.save(account, "phyvlab", &activity_rows, now)?;
+            Ok(json!({
+                "dataset": "phyvlab",
+                "status": "success",
+                "count": activity_rows.len(),
+                "changes": changes
+            }))
+        }
+        PhyVlabNetResult::Failure(status, reason) => {
+            db.failure(account, "phyvlab", status, reason, now)?;
+            Ok(json!({"dataset": "phyvlab", "status": status, "reason": reason}))
         }
     }
 }
@@ -359,6 +456,11 @@ pub fn cache_key(dataset: &str, options: &BTreeMap<String, String>) -> String {
             options.get("building").map(String::as_str).unwrap_or("1"),
             options.get("week").map(String::as_str).unwrap_or("1")
         )
+    } else if dataset == "rooms_piano" {
+        format!(
+            "rooms_piano:{}",
+            options.get("date").map(String::as_str).unwrap_or("today")
+        )
     } else {
         dataset.into()
     }
@@ -366,38 +468,50 @@ pub fn cache_key(dataset: &str, options: &BTreeMap<String, String>) -> String {
 
 trait SyncSource {
     async fn fetch(&self, dataset: &str, options: &BTreeMap<String, String>) -> Result<Vec<Value>>;
-    async fn recover(&self) -> Result<()>;
+    async fn recover(&self, need_aa: bool) -> Result<Option<campus_core::Profile>>;
 }
 struct NetworkSource<'a> {
     fetcher: Fetcher<'a>,
-    db: &'a Database,
-    paths: &'a Paths,
-    config: &'a Config,
     user: &'a str,
-    now: i64,
+    saved_password: Option<&'a str>,
+    cached_mail: &'a std::collections::HashMap<String, Value>,
 }
 impl SyncSource for NetworkSource<'_> {
     async fn fetch(&self, dataset: &str, options: &BTreeMap<String, String>) -> Result<Vec<Value>> {
-        self.fetcher.fetch(dataset, options).await
+        if dataset == "mail" {
+            self.fetcher.mail_dataset_with_cache(self.cached_mail).await
+        } else {
+            self.fetcher.fetch(dataset, options).await
+        }
     }
-    async fn recover(&self) -> Result<()> {
-        let v = vault(self.paths, self.config)?;
-        let password = v
-            .password(self.db, self.user)?
-            .ok_or(Error::SessionExpired)?;
+    async fn recover(&self, need_aa: bool) -> Result<Option<campus_core::Profile>> {
         let login = SsoLogin {
             transport: self.fetcher.transport,
         };
-        let profile = login.automatic(self.user, &password).await?;
-        self.db.save_account(&profile, self.now)?;
-        login.link_academic().await
+        if let Ok(campus_net::auth::LoginState::Active(profile)) =
+            login.challenge(self.user, false).await
+        {
+            if need_aa {
+                let _ = login.link_academic().await;
+            }
+            return Ok(Some(profile));
+        }
+        let password = self.saved_password.ok_or(Error::SessionExpired)?;
+        let profile = login.automatic(self.user, password).await?;
+        if need_aa {
+            let _ = login.link_academic().await;
+        }
+        Ok(Some(profile))
     }
 }
 async fn run_batch(
     source: &impl SyncSource,
     datasets: &[String],
     options: &BTreeMap<String, String>,
-) -> Vec<(String, Result<Vec<Value>>)> {
+) -> (
+    Vec<(String, Result<Vec<Value>>)>,
+    Option<campus_core::Profile>,
+) {
     let first = stream::iter(datasets.iter().cloned().map(|d| async move {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(300),
@@ -410,26 +524,53 @@ async fn run_batch(
     .buffer_unordered(8)
     .collect::<Vec<_>>()
     .await;
-    let expired = first
+    let expired_datasets: Vec<&str> = first
         .iter()
-        .any(|(_, r)| matches!(r, Err(Error::SessionExpired)));
-    let recovered = expired && source.recover().await.is_ok();
-    stream::iter(first.into_iter().map(|(d, result)| async move {
-        let result = if recovered && matches!(result, Err(Error::SessionExpired)) {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(300),
-                source.fetch(&d, options),
-            )
-            .await
-            .unwrap_or(Err(Error::Network))
-        } else {
-            result
-        };
-        (d, result)
+        .filter(|(_, r)| matches!(r, Err(Error::SessionExpired)))
+        .map(|(d, _)| d.as_str())
+        .collect();
+    let need_aa = expired_datasets
+        .iter()
+        .any(|d| matches!(*d, "courses" | "grades" | "grade_types" | "exams" | "rooms"));
+    let (recovered_profile, recovery_err) = if !expired_datasets.is_empty() {
+        match source.recover(need_aa).await {
+            Ok(profile) => (profile, None),
+            Err(e) => (None, Some(e)),
+        }
+    } else {
+        (None, None)
+    };
+    let recovered = !expired_datasets.is_empty() && recovery_err.is_none();
+    let results = stream::iter(first.into_iter().map(|(d, result)| {
+        let err_kind = recovery_err.as_ref().map(|e| match e {
+            Error::Rejected(msg) => Error::Rejected(msg),
+            Error::SessionExpired => Error::SessionExpired,
+            Error::ActionRequired(r) => Error::ActionRequired(r),
+            Error::SecureChannel => Error::SecureChannel,
+            _ => Error::Network,
+        });
+        async move {
+            let result = if recovered && matches!(result, Err(Error::SessionExpired)) {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(300),
+                    source.fetch(&d, options),
+                )
+                .await
+                .unwrap_or(Err(Error::Network))
+            } else if matches!(result, Err(Error::SessionExpired))
+                && let Some(err) = err_kind
+            {
+                Err(err)
+            } else {
+                result
+            };
+            (d, result)
+        }
     }))
     .buffer_unordered(8)
     .collect()
-    .await
+    .await;
+    (results, recovered_profile)
 }
 #[cfg(test)]
 mod tests {
@@ -450,10 +591,10 @@ mod tests {
                 Err(Error::SessionExpired)
             }
         }
-        async fn recover(&self) -> Result<()> {
+        async fn recover(&self, _need_aa: bool) -> Result<Option<campus_core::Profile>> {
             self.logins.set(self.logins.get() + 1);
             if self.accept_login {
-                Ok(())
+                Ok(None)
             } else {
                 Err(Error::Rejected("captcha required"))
             }
@@ -466,7 +607,7 @@ mod tests {
             fetches: Cell::new(0),
             accept_login: true,
         };
-        let results = run_batch(
+        let (results, _) = run_batch(
             &source,
             &["courses".into(), "grades".into(), "exams".into()],
             &BTreeMap::new(),
@@ -483,7 +624,7 @@ mod tests {
             fetches: Cell::new(0),
             accept_login: false,
         };
-        let results = run_batch(
+        let (results, _) = run_batch(
             &source,
             &["courses".into(), "grades".into()],
             &BTreeMap::new(),

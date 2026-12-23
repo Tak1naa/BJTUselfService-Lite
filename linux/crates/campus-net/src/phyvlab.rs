@@ -204,7 +204,7 @@ impl<'a> PhyVlabClient<'a> {
         Ok(reply)
     }
 
-    async fn probe_courses_session(&self) -> Result<bool> {
+    async fn probe_courses_session(&self) -> Result<Option<String>> {
         let courses_url = self.url("/my/courses.php")?;
         let home_url = self.url("/")?;
         let reply = self.follow(courses_url, home_url.as_str()).await?;
@@ -221,10 +221,10 @@ impl<'a> PhyVlabClient<'a> {
             course_links
         ));
         if (200..300).contains(&reply.status) && auth && !login {
-            return Ok(true);
+            return Ok(Some(body));
         }
         if reply.url.path().contains("/login/index.php") || login {
-            return Ok(false);
+            return Ok(None);
         }
         Err(Error::Network)
     }
@@ -241,10 +241,19 @@ impl<'a> PhyVlabClient<'a> {
 
     /// 自动恢复或建立物理在线会话。存在验证码时绝不提交密码。
     pub async fn establish_session(&self, creds: Option<(&str, &str)>) -> Result<SessionOutcome> {
+        self.establish_session_with_courses(creds)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub async fn establish_session_with_courses(
+        &self,
+        creds: Option<(&str, &str)>,
+    ) -> Result<(SessionOutcome, Option<String>)> {
         if self.has_session_cookie() {
             match self.probe_courses_session().await {
-                Ok(true) => return Ok(SessionOutcome::Ready),
-                Ok(false) => {
+                Ok(Some(html)) => return Ok((SessionOutcome::Ready, Some(html))),
+                Ok(None) => {
                     // 仅确认会话失效时清理已保存 cookie，临时网络故障保留原会话。
                     self.transport.clear();
                 }
@@ -254,22 +263,23 @@ impl<'a> PhyVlabClient<'a> {
         let login_page = self.load_login_page().await?;
         let html = login_page.text();
         if phyvlab::is_authenticated_page(login_page.url.as_str(), &self.origin(), &html) {
-            return Ok(SessionOutcome::Ready);
+            return Ok((SessionOutcome::Ready, None));
         }
         let Some((username, password)) =
             creds.filter(|(u, p)| !u.trim().is_empty() && !p.is_empty())
         else {
-            return Ok(SessionOutcome::AccountRequired);
+            return Ok((SessionOutcome::AccountRequired, None));
         };
         let form = phyvlab::parse_login_form(&html, &self.origin())?;
         if form.requires_captcha {
             let captcha_id = form
                 .captcha_id
                 .ok_or(Error::Malformed("phyvlab captcha id"))?;
-            return Ok(SessionOutcome::CaptchaRequired { captcha_id });
+            return Ok((SessionOutcome::CaptchaRequired { captcha_id }, None));
         }
         self.submit_login_form(form.fields, username, password)
             .await
+            .map(|o| (o, None))
     }
 
     /// 交互式登录（支持无验证码直登与阿里云点选验证后单次提交密码）。
@@ -409,34 +419,7 @@ impl<'a> PhyVlabClient<'a> {
         }
         let course_url = self.url(&format!("/course/view.php?id={}", activity.course_id))?;
         let reply = self.fetch_page(url, course_url.as_str()).await?;
-        let mut page = phyvlab::parse_assignment_page(&reply.text(), &self.origin(), activity)?;
-        if page.submission_context.is_none() {
-            let edit_url_str = page.edit_submission_url.clone().unwrap_or_else(|| {
-                format!(
-                    "{}/mod/assign/view.php?id={}&action=editsubmission",
-                    self.origin(),
-                    activity.id
-                )
-            });
-            if let Ok(edit_url) = Url::parse(&edit_url_str)
-                && self.transport.endpoints.phyvlab_allowed(&edit_url)
-            {
-                match self.fetch_page(edit_url, &activity.activity_url).await {
-                    Ok(edit_reply) => {
-                        if let Ok(edit_page) = phyvlab::parse_assignment_page(
-                            &edit_reply.text(),
-                            &self.origin(),
-                            activity,
-                        ) {
-                            page.detail =
-                                phyvlab::merge_assignment_details(page.detail, edit_page.detail);
-                        }
-                    }
-                    Err(Error::SessionExpired) => return Err(Error::SessionExpired),
-                    Err(_) => {}
-                }
-            }
-        }
+        let page = phyvlab::parse_assignment_page(&reply.text(), &self.origin(), activity)?;
         Ok(page.detail)
     }
 
@@ -444,12 +427,32 @@ impl<'a> PhyVlabClient<'a> {
         &self,
         include_details: bool,
     ) -> Result<(Vec<PhyVlabCourse>, Vec<PhyVlabActivity>)> {
-        let courses = self.fetch_courses().await?;
+        self.fetch_all_with_courses_html(include_details, None)
+            .await
+    }
+
+    pub async fn fetch_all_with_courses_html(
+        &self,
+        include_details: bool,
+        prefetched_courses_html: Option<&str>,
+    ) -> Result<(Vec<PhyVlabCourse>, Vec<PhyVlabActivity>)> {
+        let courses = match prefetched_courses_html {
+            Some(html) => phyvlab::parse_courses(html, &self.origin())?,
+            None => self.fetch_courses().await?,
+        };
+        let course_results = stream::iter(
+            courses
+                .iter()
+                .map(|course| async move { self.fetch_course_activities(course).await }),
+        )
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
         let mut activities = Vec::new();
-        for course in &courses {
-            let list = self.fetch_course_activities(course).await?;
-            activities.extend(list);
+        for res in course_results {
+            activities.extend(res?);
         }
+        activities.sort_by_key(|a| (a.course_id, a.id));
         if include_details && !activities.is_empty() {
             let fetched = stream::iter(activities.into_iter().map(|mut act| async move {
                 match self.fetch_assignment_detail(&act).await {
@@ -498,7 +501,12 @@ impl<'a> PhyVlabClient<'a> {
             if !self.is_allowed_attachment_url(&url) {
                 return Err(Error::SecureChannel);
             }
-            let current = self.get_no_redirect(url.clone(), &origin).await?;
+            let current = self
+                .transport
+                .phyvlab_send_limited(url.clone(), 100 * 1024 * 1024, |client, target| {
+                    client.get(target.clone()).header("Referer", &origin)
+                })
+                .await?;
             let status = current.status;
             if ![301, 302, 303, 307, 308].contains(&status) {
                 reply = Some(current);
@@ -511,20 +519,33 @@ impl<'a> PhyVlabClient<'a> {
             let next_str =
                 phyvlab::resolve_origin_url(url.as_str(), location).ok_or(Error::SecureChannel)?;
             let next_url = Url::parse(&next_str).map_err(|_| Error::SecureChannel)?;
+            if next_url.path().contains("/login/index.php") {
+                return Err(Error::SessionExpired);
+            }
             if !self.is_allowed_attachment_url(&next_url) {
                 return Err(Error::SecureChannel);
             }
             url = next_url;
         }
         let final_reply = reply.ok_or(Error::Network)?;
-        if !self.is_allowed_attachment_url(&final_reply.url) {
+        if final_reply.url.path().contains("/login/index.php") {
             return Err(Error::SessionExpired);
         }
-        if final_reply.url.path().contains("/login/index.php") {
+        if !self.is_allowed_attachment_url(&final_reply.url) {
             return Err(Error::SessionExpired);
         }
         if !(200..300).contains(&final_reply.status) {
             return Err(Error::Network);
+        }
+        let is_html_file = attachment.file_name.to_ascii_lowercase().ends_with(".html")
+            || attachment.file_name.to_ascii_lowercase().ends_with(".htm");
+        if !is_html_file
+            && final_reply
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        {
+            return Err(Error::SessionExpired);
         }
         if final_reply.bytes.is_empty() {
             return Err(Error::Malformed("empty phyvlab attachment"));
@@ -916,19 +937,32 @@ pub fn capture_captcha_proof(captcha_id: &str, open_browser: bool) -> Result<Phy
         eprintln!("请在浏览器打开以下地址完成物理在线验证码：{full_url}");
     }
     let deadline = Instant::now() + Duration::from_secs(180);
+    let (tx, rx) = std::sync::mpsc::channel();
     while Instant::now() < deadline {
+        if let Ok(proof) = rx.try_recv() {
+            return Ok(proof);
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                if let Some(proof) =
-                    handle_loopback_conn(&mut stream, &path, &authority, &origin, &html)
-                {
-                    return Ok(proof);
-                }
+                let tx = tx.clone();
+                let path = path.clone();
+                let authority = authority.clone();
+                let origin = origin.clone();
+                let html = html.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    if let Some(proof) =
+                        handle_loopback_conn(&mut stream, &path, &authority, &origin, &html)
+                    {
+                        let _ = tx.send(proof);
+                    }
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+                if let Ok(proof) = rx.recv_timeout(Duration::from_millis(50)) {
+                    return Ok(proof);
+                }
             }
             Err(_) => break,
         }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/Tak1naa/BJTUselfService-Lite/releases?per_page=10";
+    "https://api.github.com/repos/Tak1naa/BJTUselfService-Lite/releases?per_page=30";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -124,7 +124,9 @@ pub fn select_asset<'a>(
     prefer_pkg: Option<&str>,
 ) -> Option<&'a ReleaseAsset> {
     let ver = &release.version;
-    if let Some(pkg) = prefer_pkg {
+    if os == "linux"
+        && let Some(pkg) = prefer_pkg
+    {
         let suffix = match (pkg, arch) {
             ("deb", "x86_64") => "_amd64.deb",
             ("rpm", "x86_64") => ".x86_64.rpm",
