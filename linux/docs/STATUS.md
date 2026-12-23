@@ -11,6 +11,7 @@
   - 课表同步兼容选课窗口关闭态（`absent_list` 缺表降级、`courseselecttask/schedule` 返回「选课课表已关闭」时保留本学期主课表 `stuschedule`），同时保持对异常 HTML 的严格报错。
 - **用户习惯统一与安全修复**：`campus auth login` 默认记住密码（与 `phyvlab login` / TUI 一致，支持 `--no-remember`）；`phyvlab` 附件下载统一默认保存至系统「下载」文件夹；TUI 主界面 `Esc` 改为依次清空筛选/退出子视图而不误退；修复 `auth login` 首次同步 `SyncLock` 死锁、传输路径 Cookie 落盘、单条刷新不误推全量 `last_success_at`、`homework submit --json` 强制 `--yes` 确认、`phyvlab finalize` 无声明仍确认、Windows 无写权限 `.zip` 自更新命令以及配置项入库校验。
 - **全链路性能与并发优化**：`campus-sync` 并发同步校内与物理在线并复用单次 `Vault`、复用已缓存邮件/物理在线详情；课件与物理在线多课程并发拉取；`campus-core` 缓存 CSS `Selector` / `Regex`；`campus-db` 启用 `IMMEDIATE` 事务、`prepare_cached`、无变更短路与 `change_event` 索引；TUI 空闲阻塞 `event::read()`、忽略按键抬起事件、提交后详情刷新转后台并保留选中与弹窗状态。
+- **安全依赖升级**：将 `linux/Cargo.lock` 与 `linux/fuzz/Cargo.lock` 中的 `serde_json` 升级至 `1.0.157`（修复 `RUSTSEC-2026-0649` / `RUSTSEC-2026-0650` / `RUSTSEC-2026-0659`），并将撤回版本 `serde` / `pin-project-lite` 升级至 `1.0.230` / `0.2.19`。
 - **验证**：98 项工作区测试 + 7 项 `sqlcipher` 测试 + `--no-default-features` + Clippy（`-D warnings`）+ 格式检查全部通过；本机实测 `courses` / `courseware` / `homework` / `rooms piano` 均成功，静态 release 体积 `9.18 MiB`（`< 10 MiB`）。
 
 ## 1.0.2 Windows 纯 Rust 自更新解压修复
