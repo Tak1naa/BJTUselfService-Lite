@@ -521,3 +521,60 @@ async fn xshdzx_piano_rooms_fetches_without_school_cookie() {
             .all(|req| !req.headers.contains_key("cookie"))
     );
 }
+
+#[tokio::test]
+async fn homework_handshake_classifies_entry_before_reading_assignments() {
+    use campus_core::Error;
+    for (html, expired) in [
+        (include_str!("../../../tests/fixtures/login.html"), true),
+        ("<html>maintenance</html>", false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/module/module/28/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(html))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut ep = Endpoints::for_test(&server.uri());
+        ep.smart = "https://smart.example.invalid/".parse().unwrap();
+        let transport = SchoolTransport::new(ep, None).unwrap();
+        let result = fetch::Fetcher {
+            transport: &transport,
+        }
+        .fetch("homework", &BTreeMap::new())
+        .await;
+        if expired {
+            assert!(matches!(result, Err(Error::SessionExpired)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Malformed("smart entry redirect"))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn homework_oauth_landing_requests_session_recovery() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/module/module/28/"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/o/authorize/"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/o/authorize/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html></html>"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let transport = SchoolTransport::new(Endpoints::for_test(&server.uri()), None).unwrap();
+    let result = fetch::Fetcher {
+        transport: &transport,
+    }
+    .smart_handshake()
+    .await;
+    assert!(matches!(result, Err(campus_core::Error::SessionExpired)));
+}

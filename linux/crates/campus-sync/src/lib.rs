@@ -346,6 +346,7 @@ fn classify_sync_error(e: &Error) -> (&'static str, &'static str) {
         Error::Rejected(_) => ("needs_user_action", "login_required"),
         Error::SecureChannel => ("failed", "secure_channel"),
         Error::SmartLegacyHttp => ("failed", "smart_legacy_http"),
+        Error::Malformed("smart entry redirect") => ("failed", "smart_entry_redirect"),
         Error::Malformed(_) => ("failed", "malformed_response"),
         _ => ("failed", "network"),
     }

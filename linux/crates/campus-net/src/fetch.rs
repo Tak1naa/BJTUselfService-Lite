@@ -258,11 +258,21 @@ impl Fetcher<'_> {
             .transport
             .smart_follow(ep.mis.join("module/module/28/").unwrap())
             .await?;
+        // A stale MIS session can end at an HTTP 200 SSO form instead of form#redirect.
+        // Signal expiry before parsing so the sync batch can recover once.
+        let html = r.text();
+        if parse::session_expired(r.status, r.url.as_str(), &html) {
+            return Err(Error::SessionExpired);
+        }
+        if !(200..300).contains(&r.status) {
+            return Err(Error::Network);
+        }
         if crate::transport::same_origin(&r.url, &ep.smart) && r.status == 200 {
             return Ok(());
         }
         // Current HTTPS deployments may use the same form redirect pattern as AA.
-        let action = parse::redirect(&r.text())?;
+        let action =
+            parse::redirect(&html).map_err(|_| Error::Malformed("smart entry redirect"))?;
         let url = r.url.join(&action).map_err(|_| Error::SecureChannel)?;
         if crate::transport::is_legacy_smart_origin(&url) {
             return Err(Error::SmartLegacyHttp);

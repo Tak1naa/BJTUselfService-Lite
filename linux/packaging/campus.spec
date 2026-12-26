@@ -1,5 +1,5 @@
 Name: campus-bjtu
-Version: 1.1.0
+Version: 1.1.1
 Release: 1%{?dist}
 Summary: 交大自由行 CLI (campus) - Offline-first BJTU campus CLI
 License: MIT
@@ -24,6 +24,9 @@ tar -xzf %{SOURCE0} -C %{buildroot}
 /usr/share/man/man1/campus.1*
 
 %changelog
+* Sat Dec 26 2026 BJTU campus contributors - 1.1.1-1
+- Recover expired smart teaching sessions before parsing assignment redirects.
+
 * Wed Dec 23 2026 BJTU campus contributors - 1.1.0-1
 - Add student activity center piano room query (campus rooms piano & TUI p/a toggle), default direct BJTU proxy bypass (network.proxy), unified default password remember and Downloads directory, TUI Esc safety and concurrency/cache speedups, and adapt to updated BJTU legacy smart redirect (/ve/s.shtml, casAuth.ashx) and closed course-selection schedule pages
 

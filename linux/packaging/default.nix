@@ -1,7 +1,7 @@
 { lib, rustPlatform }:
 rustPlatform.buildRustPackage {
   pname = "campus-bjtu";
-  version = "1.1.0";
+  version = "1.1.1";
   src = lib.cleanSourceWith {
     src = ../.;
     filter = path: type: !(builtins.elem (baseNameOf path) [ "target" "artifacts" "build" ".gradle" ]);

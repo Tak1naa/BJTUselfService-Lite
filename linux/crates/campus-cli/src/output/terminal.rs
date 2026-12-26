@@ -125,6 +125,7 @@ pub fn reason_label(reason: &str) -> Option<&'static str> {
         "credentials_rejected" => Some("物理在线账号或密码无效"),
         "phyvlab_profile_incomplete" => Some("物理在线要求先在网页完善个人资料"),
         "network" => Some("网络连接失败或请求超时"),
+        "smart_entry_redirect" => Some("智慧教学入口未返回预期跳转页，请在学校门户核对登录状态"),
         "malformed_response" => Some("学校服务返回的内容格式无法识别"),
         _ => None,
     }
